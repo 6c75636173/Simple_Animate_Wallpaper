@@ -1,0 +1,21 @@
+# Suivi des mises à jour
+
+## 1.4.0 - 30/12/2026
+- Interface : thème sombre, boutons redessinés, miniatures plus grandes, nouvelle icône.
+
+## 1.3.0 - 30/12/2026
+- Ajout : un fond différent par écran, pause indépendante.
+- Ajout : miniatures dans la bibliothèque.
+- Amélioration : vidéo déchargée après 30 s cachée, reprise au même endroit.
+
+## 1.2.0 - 30/12/2026
+- Correction : pause dès que les fenêtres cachent au moins 90 % du bureau.
+
+## 1.1.0 - 30/12/2026
+- Ajout : fenêtre bibliothèque (ajouter, appliquer, supprimer, ouvrir le dossier).
+- Ajout : dossier `Vidéos\FondAnime`.
+- Ajout : démarrage automatique discret (réduit près de l'horloge).
+- Note : si « Lancer au démarrage » était coché en 1.0, le décocher puis le recocher.
+
+## 1.0.0 - 30/12/2026
+- Première version : vidéo en fond d'écran, pause automatique, icône près de l'horloge.

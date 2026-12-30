@@ -1,6 +1,14 @@
 #define INITGUID
 #include <windows.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <commctrl.h>
+#include <shobjidl.h>
+#include <dxgi1_3.h>
+#include <uxtheme.h>
+#include <knownfolders.h>
+#include <stdio.h>
+#include <wchar.h>
 #include <commdlg.h>
 #include <wtsapi32.h>
 #include <dwmapi.h>
@@ -10,18 +18,24 @@
 #include "mfmediaengine.h"
 
 static HINSTANCE inst;
-static HWND ctl, video;
-static IMFMediaEngine* engine;
+static HWND ctl;
 static IMFDXGIDeviceManager* manager;
 static ID3D11Device* device;
-static bool userPause, locked, screenOff, covered;
-static wchar_t file[MAX_PATH];
+static bool userPause, locked, screenOff;
 static NOTIFYICONDATAW nid;
 static const wchar_t* KEY = L"Software\\FondAnime";
 static const wchar_t* RUN = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-enum { WM_TRAY = WM_APP, WM_META, WM_FAIL, ID_OPEN = 1, ID_PAUSE, ID_BOOT, ID_QUIT };
+enum { WM_TRAY = WM_APP, WM_META, WM_FAIL, ID_OPEN = 1, ID_PAUSE, ID_BOOT, ID_QUIT, ID_ADD, ID_APPLY, ID_DEL, ID_DIR, ID_LIST };
+static HWND list, combo, ctrls[7];
+static HIMAGELIST thumbs;
+static HFONT font, title;
+static const COLORREF BG = RGB(24, 24, 28), PANEL = RGB(32, 32, 38), BTN = RGB(48, 48, 56),
+                      ACCENT = RGB(108, 92, 231), TXT = RGB(240, 240, 245), DIM = RGB(150, 150, 162);
+static int S(int v) { return MulDiv(v, GetDpiForWindow(ctl), 96); }
+static wchar_t folder[MAX_PATH];
 
 struct Notify : IMFMediaEngineNotify {
+    int screen = 0;
     STDMETHODIMP QueryInterface(REFIID r, void** p) {
         if (r == IID_IUnknown || r == IID_IMFMediaEngineNotify) { *p = this; return S_OK; }
         *p = nullptr; return E_NOINTERFACE;
@@ -29,37 +43,54 @@ struct Notify : IMFMediaEngineNotify {
     STDMETHODIMP_(ULONG) AddRef() { return 1; }
     STDMETHODIMP_(ULONG) Release() { return 1; }
     STDMETHODIMP EventNotify(DWORD e, DWORD_PTR, DWORD) {
-        if (e == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA) PostMessageW(ctl, WM_META, 0, 0);
-        if (e == MF_MEDIA_ENGINE_EVENT_ERROR) PostMessageW(ctl, WM_FAIL, 0, 0);
+        if (e == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA) PostMessageW(ctl, WM_META, screen, 0);
+        if (e == MF_MEDIA_ENGINE_EVENT_ERROR) PostMessageW(ctl, WM_FAIL, screen, 0);
         return S_OK;
     }
-} notify;
+};
 
-static void Apply() {
-    if (!engine) return;
-    SYSTEM_POWER_STATUS p; GetSystemPowerStatus(&p);
-    bool stop = userPause || locked || screenOff || covered || p.ACLineStatus == 0;
-    if (stop && !engine->IsPaused()) engine->Pause();
-    if (!stop && engine->IsPaused()) engine->Play();
-}
+struct Screen {
+    HMONITOR mon; RECT area, work; HWND video; IMFMediaEngine* engine;
+    wchar_t file[MAX_PATH]; bool covered; ULONGLONG since; double pos; Notify notify;
+};
+static Screen sc[8];
+static int count;
 
-static BOOL CALLBACK Covers(HWND w, LPARAM out) {
+static BOOL CALLBACK Covers(HWND w, LPARAM region) {
     if (!IsWindowVisible(w) || IsIconic(w)) return TRUE;
     int cloaked = 0; DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloaked, sizeof cloaked);
-    if (cloaked || (GetWindowLongW(w, GWL_EXSTYLE) & (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW))) return TRUE;
+    LONG ex = GetWindowLongW(w, GWL_EXSTYLE);
+    if (cloaked || (ex & (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW))) return TRUE;
+    BYTE alpha = 255; DWORD fl = 0;
+    if ((ex & WS_EX_LAYERED) && GetLayeredWindowAttributes(w, nullptr, &alpha, &fl) && (fl & LWA_ALPHA) && alpha < 255) return TRUE;
     wchar_t c[64]; GetClassNameW(w, c, 64);
     if (!lstrcmpW(c, L"Progman") || !lstrcmpW(c, L"WorkerW")) return TRUE;
-    MONITORINFO m = { sizeof m };
-    GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &m);
-    if (MonitorFromWindow(w, MONITOR_DEFAULTTONULL) != MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY)) return TRUE;
-    RECT r; GetWindowRect(w, &r);
-    if (IsZoomed(w) || (r.left <= m.rcMonitor.left && r.top <= m.rcMonitor.top &&
-        r.right >= m.rcMonitor.right && r.bottom >= m.rcMonitor.bottom)) { *(bool*)out = true; return FALSE; }
+    RECT r;
+    if (FAILED(DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &r, sizeof r))) GetWindowRect(w, &r);
+    HRGN h = CreateRectRgnIndirect(&r);
+    CombineRgn((HRGN)region, (HRGN)region, h, RGN_DIFF);
+    DeleteObject(h);
     return TRUE;
 }
 
+// Vrai si moins de 10 % du bureau reste visible
+static bool Hidden(const RECT& work) {
+    HRGN rg = CreateRectRgnIndirect(&work);
+    EnumWindows(Covers, (LPARAM)rg);
+    DWORD n = GetRegionData(rg, 0, nullptr);
+    RGNDATA* d = (RGNDATA*)HeapAlloc(GetProcessHeap(), 0, n);
+    long long left = 0;
+    if (d && GetRegionData(rg, n, d)) {
+        RECT* r = (RECT*)d->Buffer;
+        for (DWORD k = 0; k < d->rdh.nCount; k++) left += (long long)(r[k].right - r[k].left) * (r[k].bottom - r[k].top);
+    }
+    if (d) HeapFree(GetProcessHeap(), 0, d);
+    DeleteObject(rg);
+    return left * 10 < (long long)(work.right - work.left) * (work.bottom - work.top);
+}
+
 // Place la fenêtre video derriere les icones (ancien et nouveau bureau 24H2)
-static void CreateVideoWindow() {
+static void CreateVideoWindow(Screen& s) {
     HWND progman = FindWindowW(L"Progman", nullptr);
     SendMessageTimeoutW(progman, 0x052C, 0xD, 1, SMTO_NORMAL, 1000, nullptr);
     HWND worker = nullptr;
@@ -71,46 +102,103 @@ static void CreateVideoWindow() {
     HWND defview = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
     bool modern = !worker && defview;
     HWND parent = modern ? progman : (worker ? worker : progman);
-    int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
-    POINT o = {0, 0}; ScreenToClient(parent, &o);
-    video = CreateWindowExW(modern ? WS_EX_LAYERED : 0, L"FondVideo", L"", WS_CHILD | WS_VISIBLE,
+    int w = s.area.right - s.area.left, h = s.area.bottom - s.area.top;
+    POINT o = {s.area.left, s.area.top}; ScreenToClient(parent, &o);
+    s.video = CreateWindowExW(modern ? WS_EX_LAYERED : 0, L"FondVideo", L"", WS_CHILD | WS_VISIBLE,
                             o.x, o.y, w, h, parent, nullptr, inst, nullptr);
-    if (modern && video) {
-        SetLayeredWindowAttributes(video, 0, 255, LWA_ALPHA);
-        SetWindowPos(video, defview, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (modern && s.video) {
+        SetLayeredWindowAttributes(s.video, 0, 255, LWA_ALPHA);
+        SetWindowPos(s.video, defview, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 }
 
-static void Stop() {
-    if (engine) { engine->Shutdown(); engine->Release(); engine = nullptr; }
+static void Stop(Screen& s) {
+    if (s.engine) { s.engine->Shutdown(); s.engine->Release(); s.engine = nullptr; }
 }
 
-static void Play() {
-    Stop();
-    if (!file[0]) return;
-    if (!IsWindow(video)) CreateVideoWindow();
+static void Play(Screen& s) {
+    Stop(s);
+    if (!s.file[0]) return;
+    if (!IsWindow(s.video)) CreateVideoWindow(s);
     IMFMediaEngineClassFactory* f = nullptr; IMFAttributes* a = nullptr;
     if (FAILED(CoCreateInstance(CLSID_MFMediaEngineClassFactory, nullptr, CLSCTX_INPROC_SERVER,
                                 IID_IMFMediaEngineClassFactory, (void**)&f))) return;
     MFCreateAttributes(&a, 3);
-    a->SetUnknown(MF_MEDIA_ENGINE_CALLBACK, &notify);
+    a->SetUnknown(MF_MEDIA_ENGINE_CALLBACK, &s.notify);
     a->SetUnknown(MF_MEDIA_ENGINE_DXGI_MANAGER, manager);
-    a->SetUINT64(MF_MEDIA_ENGINE_PLAYBACK_HWND, (UINT64)(ULONG_PTR)video);
-    if (SUCCEEDED(f->CreateInstance(0, a, &engine))) {
-        engine->SetMuted(TRUE);
-        engine->SetLoop(TRUE);
-        engine->SetAutoPlay(TRUE);
-        BSTR s = SysAllocString(file);
-        engine->SetSource(s);
-        SysFreeString(s);
+    a->SetUINT64(MF_MEDIA_ENGINE_PLAYBACK_HWND, (UINT64)(ULONG_PTR)s.video);
+    if (SUCCEEDED(f->CreateInstance(0, a, &s.engine))) {
+        s.engine->SetMuted(TRUE);
+        s.engine->SetLoop(TRUE);
+        s.engine->SetAutoPlay(TRUE);
+        BSTR u = SysAllocString(s.file);
+        s.engine->SetSource(u);
+        SysFreeString(u);
     }
     a->Release(); f->Release();
 }
 
+// Pause, puis liberation de la video apres 30 s cachee
+static void Apply() {
+    SYSTEM_POWER_STATUS p; GetSystemPowerStatus(&p);
+    for (int i = 0; i < count; i++) {
+        Screen& s = sc[i];
+        bool unseen = s.covered || locked || screenOff;
+        bool stop = unseen || userPause || p.ACLineStatus == 0;
+        if (!unseen) s.since = 0;
+        else if (!s.since) s.since = GetTickCount64();
+        if (s.engine && s.since && GetTickCount64() - s.since > 30000) {
+            s.pos = s.engine->GetCurrentTime();
+            Stop(s);
+            IDXGIDevice3* d = nullptr;
+            if (SUCCEEDED(device->QueryInterface(IID_IDXGIDevice3, (void**)&d))) { d->Trim(); d->Release(); }
+        }
+        if (!s.engine) { if (!unseen && s.file[0]) Play(s); continue; }
+        if (stop && !s.engine->IsPaused()) s.engine->Pause();
+        if (!stop && s.engine->IsPaused()) s.engine->Play();
+    }
+}
+
+static void Clear() {
+    for (int i = 0; i < count; i++) { Stop(sc[i]); if (IsWindow(sc[i].video)) DestroyWindow(sc[i].video); sc[i].video = nullptr; }
+    count = 0;
+}
+
+static const wchar_t* ValueName(int i) { static wchar_t n[16]; wsprintfW(n, L"Video%d", i); return n; }
+
+// Detecte les ecrans et relit le fond de chacun
+static void Detect() {
+    Clear();
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR h, HDC, LPRECT, LPARAM) -> BOOL {
+        if (count == 8) return FALSE;
+        Screen& s = sc[count];
+        MONITORINFO m = { sizeof m }; GetMonitorInfoW(h, &m);
+        s.mon = h; s.area = m.rcMonitor; s.work = m.rcWork; s.since = 0; s.pos = 0; s.covered = false;
+        s.notify.screen = count; s.file[0] = 0;
+        DWORD n = sizeof s.file;
+        if (RegGetValueW(HKEY_CURRENT_USER, KEY, ValueName(count), RRF_RT_REG_SZ, 0, s.file, &n)) {
+            n = sizeof s.file; RegGetValueW(HKEY_CURRENT_USER, KEY, L"Video", RRF_RT_REG_SZ, 0, s.file, &n);
+        }
+        count++;
+        return TRUE;
+    }, 0);
+    if (combo) {
+        SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+        SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)L"Tous les écrans");
+        for (int i = 0; i < count; i++) {
+            wchar_t t[64]; wsprintfW(t, L"Écran %d (%d×%d)", i + 1, sc[i].area.right - sc[i].area.left, sc[i].area.bottom - sc[i].area.top);
+            SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)t);
+        }
+        SendMessageW(combo, CB_SETCURSEL, 0, 0);
+    }
+    Apply();
+}
+
 // Remplit l'ecran sans deformer (rogne ce qui depasse)
-static void Fit() {
+static void Fit(Screen& s) {
+    IMFMediaEngine* engine = s.engine;
     IMFMediaEngineEx* ex = nullptr;
-    DWORD vw = 0, vh = 0; RECT r; GetClientRect(video, &r);
+    DWORD vw = 0, vh = 0; RECT r; GetClientRect(s.video, &r);
     if (!engine || FAILED(engine->GetNativeVideoSize(&vw, &vh)) || !vw || !vh || !r.bottom) return;
     if (FAILED(engine->QueryInterface(IID_IMFMediaEngineEx, (void**)&ex))) return;
     float k = ((float)r.right / r.bottom) / ((float)vw / vh);
@@ -122,50 +210,230 @@ static void Fit() {
     ex->Release();
 }
 
-static void Choose() {
-    wchar_t f[MAX_PATH] = L"";
+// Miniature Windows recadree en 160x90 (unites a 96 ppp)
+static int Thumb(const wchar_t* path) {
+    int w, h; ImageList_GetIconSize(thumbs, &w, &h);
+    HDC screen = GetDC(nullptr), dst = CreateCompatibleDC(screen), src = CreateCompatibleDC(screen);
+    HBITMAP out = CreateCompatibleBitmap(screen, w, h);
+    HGDIOBJ old = SelectObject(dst, out);
+    RECT r = {0, 0, w, h}; SetDCBrushColor(dst, BTN); FillRect(dst, &r, (HBRUSH)GetStockObject(DC_BRUSH));
+    IShellItemImageFactory* f = nullptr; HBITMAP bmp = nullptr;
+    if (SUCCEEDED(SHCreateItemFromParsingName(path, nullptr, IID_IShellItemImageFactory, (void**)&f))) {
+        if (SUCCEEDED(f->GetImage({w, h}, SIIGBF_BIGGERSIZEOK, &bmp))) {
+            BITMAP b; GetObjectW(bmp, sizeof b, &b);
+            HGDIOBJ o = SelectObject(src, bmp);
+            int cw = b.bmWidth, ch = cw * h / w;
+            if (ch > b.bmHeight) { ch = b.bmHeight; cw = ch * w / h; }
+            SetStretchBltMode(dst, HALFTONE);
+            StretchBlt(dst, 0, 0, w, h, src, (b.bmWidth - cw) / 2, (b.bmHeight - ch) / 2, cw, ch, SRCCOPY);
+            SelectObject(src, o); DeleteObject(bmp);
+        }
+        f->Release();
+    }
+    SelectObject(dst, old);
+    int i = ImageList_Add(thumbs, out, nullptr);
+    DeleteObject(out); DeleteDC(dst); DeleteDC(src); ReleaseDC(nullptr, screen);
+    return i;
+}
+
+static void Refresh() {
+    ListView_DeleteAllItems(list); ImageList_RemoveAll(thumbs);
+    wchar_t pat[MAX_PATH + 8]; wsprintfW(pat, L"%s\\*", folder);
+    WIN32_FIND_DATAW d; HANDLE h = FindFirstFileW(pat, &d);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        const wchar_t* x = wcsrchr(d.cFileName, L'.');
+        if (x && (!lstrcmpiW(x, L".mp4") || !lstrcmpiW(x, L".mov") || !lstrcmpiW(x, L".wmv") || !lstrcmpiW(x, L".m4v"))) {
+            wchar_t full[MAX_PATH]; swprintf(full, MAX_PATH, L"%ls\\%ls", folder, d.cFileName);
+            LVITEMW it = {}; it.mask = LVIF_TEXT | LVIF_IMAGE; it.iItem = ListView_GetItemCount(list);
+            it.pszText = d.cFileName; it.iImage = Thumb(full);
+            SendMessageW(list, LVM_INSERTITEMW, 0, (LPARAM)&it);
+        }
+    } while (FindNextFileW(h, &d));
+    FindClose(h);
+}
+
+static bool Selected(wchar_t* out) {
+    int i = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+    if (i < 0) return false;
+    wchar_t name[MAX_PATH] = L"";
+    LVITEMW it = {}; it.pszText = name; it.cchTextMax = MAX_PATH;
+    SendMessageW(list, LVM_GETITEMTEXTW, i, (LPARAM)&it);
+    return swprintf(out, MAX_PATH, L"%ls\\%ls", folder, name) > 0;
+}
+
+static void Assign(int i, const wchar_t* f) {
+    Screen& s = sc[i];
+    Stop(s); s.pos = 0; s.since = 0; lstrcpyW(s.file, f);
+    if (!f[0] && IsWindow(s.video)) { DestroyWindow(s.video); s.video = nullptr; }
+    RegSetKeyValueW(HKEY_CURRENT_USER, KEY, ValueName(i), REG_SZ, f, (lstrlenW(f) + 1) * 2);
+}
+
+// Copie les videos choisies dans Videos\FondAnime
+static void Add() {
+    static wchar_t f[8192]; f[0] = 0;
     OPENFILENAMEW o = { sizeof o };
-    o.hwndOwner = ctl; o.lpstrFile = f; o.nMaxFile = MAX_PATH;
+    o.hwndOwner = ctl; o.lpstrFile = f; o.nMaxFile = 8192;
     o.lpstrFilter = L"Vidéos\0*.mp4;*.mov;*.wmv;*.m4v\0";
-    o.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+    o.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_ALLOWMULTISELECT | OFN_EXPLORER;
     if (!GetOpenFileNameW(&o)) return;
-    lstrcpyW(file, f);
-    RegSetKeyValueW(HKEY_CURRENT_USER, KEY, L"Video", REG_SZ, file, (lstrlenW(file) + 1) * 2);
-    Play();
+    static wchar_t from[32768]; int n = 0;
+    wchar_t* p = f + lstrlenW(f) + 1;
+    if (!*p) n = swprintf(from, 32767, L"%ls", f) + 1;
+    else for (; *p; p += lstrlenW(p) + 1) {
+        int k = swprintf(from + n, 32767 - n, L"%ls\\%ls", f, p);
+        if (k < 0) break;
+        n += k + 1;
+    }
+    from[n] = 0;
+    wchar_t to[MAX_PATH + 1] = {}; lstrcpyW(to, folder);
+    SHFILEOPSTRUCTW op = {};
+    op.hwnd = ctl; op.wFunc = FO_COPY; op.pFrom = from; op.pTo = to;
+    op.fFlags = FOF_RENAMEONCOLLISION;
+    SHFileOperationW(&op);
+    Refresh();
+}
+
+static void Use() {
+    wchar_t f[MAX_PATH];
+    if (!Selected(f)) return;
+    int c = (int)SendMessageW(combo, CB_GETCURSEL, 0, 0);
+    for (int i = 0; i < count; i++) if (c <= 0 || c - 1 == i) Assign(i, f);
+    userPause = false; Apply();
+}
+
+// Envoie la video a la corbeille
+static void Remove() {
+    wchar_t f[MAX_PATH + 1] = {};
+    if (!Selected(f)) return;
+    for (int i = 0; i < count; i++) if (!lstrcmpiW(f, sc[i].file)) Assign(i, L"");
+    SHFILEOPSTRUCTW op = {};
+    op.hwnd = ctl; op.wFunc = FO_DELETE; op.pFrom = f; op.fFlags = FOF_ALLOWUNDO;
+    SHFileOperationW(&op);
+    Refresh();
+}
+
+static void Show() { Refresh(); ShowWindow(ctl, SW_RESTORE); SetForegroundWindow(ctl); }
+
+static void Layout() {
+    RECT r; GetClientRect(ctl, &r);
+    int m = S(20), bh = S(36), top = S(78), y = r.bottom - m - bh;
+    MoveWindow(combo, r.right - m - S(240), S(24), S(240), S(300), TRUE);
+    MoveWindow(list, m, top, r.right - 2 * m, y - top - S(16), TRUE);
+    MoveWindow(ctrls[0], m, y, S(110), bh, TRUE);
+    MoveWindow(ctrls[2], m + S(118), y, S(100), bh, TRUE);
+    MoveWindow(ctrls[3], m + S(226), y, S(90), bh, TRUE);
+    MoveWindow(ctrls[1], r.right - m - S(120), y, S(120), bh, TRUE);
+    MoveWindow(ctrls[4], r.right - m - S(228), y, S(100), bh, TRUE);
+    MoveWindow(ctrls[5], r.right - m - S(392), y, S(156), bh, TRUE);
+    ListView_Arrange(list, LVA_DEFAULT);
+    InvalidateRect(ctl, nullptr, TRUE);
+}
+
+static bool Boot();
+
+static void DrawButton(const DRAWITEMSTRUCT* d) {
+    bool down = d->itemState & ODS_SELECTED, focus = d->itemState & ODS_FOCUS;
+    COLORREF fill = d->CtlID == ID_APPLY ? ACCENT : BTN;
+    if (down) fill = RGB(GetRValue(fill) * 3 / 4, GetGValue(fill) * 3 / 4, GetBValue(fill) * 3 / 4);
+    HDC dc = d->hDC; RECT r = d->rcItem;
+    SetDCBrushColor(dc, BG); FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
+    SetDCBrushColor(dc, fill); SetDCPenColor(dc, focus ? DIM : fill);
+    SelectObject(dc, GetStockObject(DC_BRUSH)); SelectObject(dc, GetStockObject(DC_PEN));
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, S(12), S(12));
+    wchar_t t[64]; GetWindowTextW(d->hwndItem, t, 64);
+    if (d->CtlID == ID_PAUSE) lstrcpyW(t, userPause ? L"Reprendre" : L"Pause");
+    if (d->CtlID == ID_BOOT) lstrcpyW(t, Boot() ? L"Démarrage : oui" : L"Démarrage : non");
+    SetBkMode(dc, TRANSPARENT); SetTextColor(dc, TXT); SelectObject(dc, font);
+    DrawTextW(dc, t, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
+static void Paint() {
+    PAINTSTRUCT p; HDC dc = BeginPaint(ctl, &p);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, TXT); SelectObject(dc, title); TextOutW(dc, S(20), S(12), L"FondAnime", 9);
+    const wchar_t* sub = L"Double-clique sur un fond pour l'appliquer";
+    SetTextColor(dc, DIM); SelectObject(dc, font); TextOutW(dc, S(20), S(50), sub, lstrlenW(sub));
+    if (list && !ListView_GetItemCount(list)) SetWindowTextW(ctl, L"FondAnime - clique sur « Ajouter » pour commencer");
+    else SetWindowTextW(ctl, L"FondAnime");
+    EndPaint(ctl, &p);
+}
+
+static void BuildUi() {
+    const wchar_t* t[] = { L"+ Ajouter", L"Appliquer", L"Supprimer", L"Dossier", L"Pause", L"Démarrage" };
+    int id[] = { ID_ADD, ID_APPLY, ID_DEL, ID_DIR, ID_PAUSE, ID_BOOT };
+    font = CreateFontW(-S(14), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    title = CreateFontW(-S(28), 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    BOOL dark = TRUE; DwmSetWindowAttribute(ctl, 20, &dark, sizeof dark);
+    combo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST, 0, 0, 0, 0, ctl, nullptr, inst, nullptr);
+    SetWindowTheme(combo, L"DarkMode_CFD", nullptr);
+    SendMessageW(combo, WM_SETFONT, (WPARAM)font, TRUE);
+    thumbs = ImageList_Create(S(208), S(117), ILC_COLOR32, 16, 16);
+    list = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_ICON | LVS_SINGLESEL | LVS_AUTOARRANGE | LVS_SHOWSELALWAYS,
+                           0, 0, 0, 0, ctl, (HMENU)ID_LIST, inst, nullptr);
+    SetWindowTheme(list, L"DarkMode_Explorer", nullptr);
+    SendMessageW(list, WM_SETFONT, (WPARAM)font, TRUE);
+    ListView_SetExtendedListViewStyle(list, LVS_EX_DOUBLEBUFFER);
+    ListView_SetImageList(list, thumbs, LVSIL_NORMAL);
+    ListView_SetIconSpacing(list, S(230), S(170));
+    ListView_SetBkColor(list, PANEL); ListView_SetTextBkColor(list, PANEL); ListView_SetTextColor(list, TXT);
+    for (int i = 0; i < 6; i++)
+        ctrls[i] = CreateWindowExW(0, L"BUTTON", t[i], WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                                   0, 0, 0, 0, ctl, (HMENU)(INT_PTR)id[i], inst, nullptr);
 }
 
 static bool Boot() { return !RegGetValueW(HKEY_CURRENT_USER, RUN, L"FondAnime", RRF_RT_REG_SZ, 0, 0, 0); }
 
+static void ToggleBoot() {
+    if (Boot()) RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, L"FondAnime");
+    else {
+        wchar_t e[MAX_PATH], q[MAX_PATH + 16];
+        GetModuleFileNameW(nullptr, e, MAX_PATH); wsprintfW(q, L"\"%s\" --tray", e);
+        RegSetKeyValueW(HKEY_CURRENT_USER, RUN, L"FondAnime", REG_SZ, q, (lstrlenW(q) + 1) * 2);
+    }
+    InvalidateRect(ctrls[5], nullptr, TRUE);
+}
+
 static void Menu() {
     HMENU m = CreatePopupMenu();
-    AppendMenuW(m, 0, ID_OPEN, L"Choisir une vidéo…");
+    AppendMenuW(m, 0, ID_OPEN, L"Ouvrir la bibliothèque");
     AppendMenuW(m, userPause ? MF_CHECKED : 0, ID_PAUSE, L"Pause");
     AppendMenuW(m, Boot() ? MF_CHECKED : 0, ID_BOOT, L"Lancer au démarrage");
     AppendMenuW(m, 0, ID_QUIT, L"Quitter");
     POINT p; GetCursorPos(&p); SetForegroundWindow(ctl);
     int c = TrackPopupMenu(m, TPM_RETURNCMD, p.x, p.y, 0, ctl, nullptr);
     DestroyMenu(m);
-    if (c == ID_OPEN) Choose();
-    if (c == ID_PAUSE) { userPause = !userPause; Apply(); }
-    if (c == ID_BOOT) {
-        if (Boot()) RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, L"FondAnime");
-        else {
-            wchar_t e[MAX_PATH], q[MAX_PATH + 2];
-            GetModuleFileNameW(nullptr, e, MAX_PATH); wsprintfW(q, L"\"%s\"", e);
-            RegSetKeyValueW(HKEY_CURRENT_USER, RUN, L"FondAnime", REG_SZ, q, (lstrlenW(q) + 1) * 2);
-        }
-    }
+    if (c == ID_OPEN) Show();
+    if (c == ID_PAUSE) { userPause = !userPause; Apply(); InvalidateRect(ctrls[4], nullptr, TRUE); }
+    if (c == ID_BOOT) ToggleBoot();
     if (c == ID_QUIT) DestroyWindow(ctl);
 }
 
 static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     static UINT taskbar = RegisterWindowMessageW(L"TaskbarCreated");
-    if (m == taskbar) { Shell_NotifyIconW(NIM_ADD, &nid); Stop(); if (IsWindow(video)) DestroyWindow(video); video = nullptr; Play(); }
+    if (m == taskbar) { Shell_NotifyIconW(NIM_ADD, &nid); Detect(); }
     switch (m) {
-    case WM_TRAY: if (lp == WM_RBUTTONUP || lp == WM_LBUTTONUP) Menu(); return 0;
-    case WM_META: Fit(); Apply(); return 0;
+    case WM_TRAY: if (lp == WM_RBUTTONUP) Menu(); if (lp == WM_LBUTTONUP) Show(); return 0;
+    case WM_SIZE: Layout(); return 0;
+    case WM_PAINT: Paint(); return 0;
+    case WM_DRAWITEM: DrawButton((DRAWITEMSTRUCT*)lp); return TRUE;
+    case WM_GETMINMAXINFO: ((MINMAXINFO*)lp)->ptMinTrackSize = { S(800), S(480) }; return 0;
+    case WM_CLOSE: ShowWindow(w, SW_HIDE); return 0;
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case ID_ADD: Add(); break;
+        case ID_APPLY: Use(); break;
+        case ID_DEL: Remove(); break;
+        case ID_DIR: ShellExecuteW(w, L"open", folder, nullptr, nullptr, SW_SHOWNORMAL); break;
+        case ID_PAUSE: userPause = !userPause; Apply(); InvalidateRect(ctrls[4], nullptr, TRUE); break;
+        case ID_BOOT: ToggleBoot(); break;
+        }
+        return 0;
+    case WM_META: if ((int)wp < count && sc[wp].engine) { Fit(sc[wp]); if (sc[wp].pos > 0) sc[wp].engine->SetCurrentTime(sc[wp].pos); } Apply(); return 0;
     case WM_FAIL: MessageBoxW(w, L"Vidéo illisible. Utilise un MP4 en H.264.", L"FondAnime", MB_ICONWARNING); return 0;
-    case WM_TIMER: covered = false; EnumWindows(Covers, (LPARAM)&covered); Apply(); return 0;
+    case WM_TIMER: for (int i = 0; i < count; i++) sc[i].covered = Hidden(sc[i].work); Apply(); return 0;
+    case WM_NOTIFY: if (((NMHDR*)lp)->hwndFrom == list && ((NMHDR*)lp)->code == (UINT)NM_DBLCLK) Use(); return 0;
+    case WM_SETTINGCHANGE: if (wp == SPI_SETWORKAREA) Detect(); return 0;
     case WM_WTSSESSION_CHANGE:
         if (wp == WTS_SESSION_LOCK) locked = true;
         if (wp == WTS_SESSION_UNLOCK) locked = false;
@@ -173,16 +441,18 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     case WM_POWERBROADCAST:
         if (wp == PBT_POWERSETTINGCHANGE) screenOff = ((POWERBROADCAST_SETTING*)lp)->Data[0] == 0;
         Apply(); return TRUE;
-    case WM_DISPLAYCHANGE: Stop(); if (IsWindow(video)) DestroyWindow(video); video = nullptr; Play(); return 0;
-    case WM_DESTROY: Stop(); if (IsWindow(video)) DestroyWindow(video); Shell_NotifyIconW(NIM_DELETE, &nid); PostQuitMessage(0); return 0;
+    case WM_DISPLAYCHANGE: Detect(); return 0;
+    case WM_DESTROY: Clear(); Shell_NotifyIconW(NIM_DELETE, &nid); PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(w, m, wp, lp);
 }
 
-int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
+int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR cmd, int) {
     inst = h;
     CreateMutexW(nullptr, TRUE, L"FondAnimeUnique");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        PostMessageW(FindWindowW(L"FondCtl", nullptr), WM_TRAY, 0, WM_LBUTTONUP); return 0;
+    }
     SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     MFStartup(MF_VERSION);
@@ -195,18 +465,26 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
 
     WNDCLASSW c = {}; c.hInstance = h; c.lpfnWndProc = DefWindowProcW; c.lpszClassName = L"FondVideo";
     RegisterClassW(&c);
-    c.lpfnWndProc = Proc; c.lpszClassName = L"FondCtl"; RegisterClassW(&c);
-    ctl = CreateWindowExW(0, L"FondCtl", L"FondAnime", WS_OVERLAPPED, 0, 0, 0, 0, nullptr, nullptr, h, nullptr);
+    c.lpfnWndProc = Proc; c.lpszClassName = L"FondCtl"; c.hbrBackground = CreateSolidBrush(BG); c.hIcon = LoadIconW(h, MAKEINTRESOURCEW(2)); c.hCursor = LoadCursorW(nullptr, IDC_ARROW); RegisterClassW(&c);
+    ctl = CreateWindowExW(0, L"FondCtl", L"FondAnime - Bibliothèque", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 700, 460, nullptr, nullptr, h, nullptr);
     nid.cbSize = sizeof nid; nid.hWnd = ctl; nid.uID = 1;
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP; nid.uCallbackMessage = WM_TRAY;
-    nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION); lstrcpyW(nid.szTip, L"Fond animé");
+    nid.hIcon = LoadIconW(h, MAKEINTRESOURCEW(2)); lstrcpyW(nid.szTip, L"Fond animé");
     Shell_NotifyIconW(NIM_ADD, &nid);
     WTSRegisterSessionNotification(ctl, NOTIFY_FOR_THIS_SESSION);
     RegisterPowerSettingNotification(ctl, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
     SetTimer(ctl, 1, 1000, nullptr);
-    DWORD n = sizeof file;
-    RegGetValueW(HKEY_CURRENT_USER, KEY, L"Video", RRF_RT_REG_SZ, 0, file, &n);
-    if (file[0]) Play(); else Choose();
+    INITCOMMONCONTROLSEX ic = { sizeof ic, ICC_LISTVIEW_CLASSES }; InitCommonControlsEx(&ic);
+    PWSTR v = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Videos, 0, nullptr, &v))) {
+        swprintf(folder, MAX_PATH, L"%ls\\FondAnime", v); CoTaskMemFree(v);
+        CreateDirectoryW(folder, nullptr);
+    }
+    int u = GetDpiForWindow(ctl);
+    SetWindowPos(ctl, 0, 0, 0, MulDiv(960, u, 96), MulDiv(620, u, 96), SWP_NOMOVE | SWP_NOZORDER);
+    BuildUi(); Layout();
+    Detect();
+    if (!wcsstr(cmd, L"--tray")) Show();
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
     MFShutdown();
