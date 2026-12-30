@@ -1,5 +1,10 @@
 # Suivi des mises à jour
 
+## 1.6.0 - 30/12/2026
+- Ajout : rotation automatique (tous ou favoris, ordre alphabétique ou aléatoire).
+- Ajout : favoris, recherche, renommage, glisser-déposer.
+- Ajout : « Fond suivant » (menu et Ctrl+Alt+N).
+
 ## 1.5.0 - 30/12/2026
 - Ajout : fenêtre Paramètres (seuil, délai mémoire, batterie, remplir/ajuster, applications en exception).
 - Correction : la vidéo n’est déchargée que si le bureau est entièrement caché.

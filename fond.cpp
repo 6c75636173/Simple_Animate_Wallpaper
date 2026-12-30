@@ -7,6 +7,9 @@
 #include <dxgi1_3.h>
 #include <uxtheme.h>
 #include <shlwapi.h>
+#include <map>
+#include <string>
+#include <vector>
 #include <knownfolders.h>
 #include <stdio.h>
 #include <wchar.h>
@@ -23,6 +26,10 @@ static DWORD threshold = 90, delaySec = 30, battery = 1, mode = 0;
 static wchar_t except[4096] = L"|";
 static HWND cfg, exlist;
 static bool excluded;
+static DWORD rotMin, randomOrder, favOnly;
+static wchar_t favs[8192] = L"|";
+static HWND search, favBtn, renBtn;
+static std::map<std::wstring, int> cache;
 static HWND ctl;
 static IMFDXGIDeviceManager* manager;
 static ID3D11Device* device;
@@ -30,7 +37,7 @@ static bool userPause, locked, screenOff;
 static NOTIFYICONDATAW nid;
 static const wchar_t* KEY = L"Software\\FondAnime";
 static const wchar_t* RUN = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-enum { WM_TRAY = WM_APP, WM_META, WM_FAIL, ID_OPEN = 1, ID_PAUSE, ID_BOOT, ID_QUIT, ID_ADD, ID_APPLY, ID_DEL, ID_DIR, ID_LIST, ID_CFG, ID_TH, ID_DELAY, ID_BAT, ID_MODE, ID_EXC, ID_EXADD, ID_EXDEL };
+enum { WM_TRAY = WM_APP, WM_META, WM_FAIL, ID_OPEN = 1, ID_PAUSE, ID_BOOT, ID_QUIT, ID_ADD, ID_APPLY, ID_DEL, ID_DIR, ID_LIST, ID_CFG, ID_TH, ID_DELAY, ID_BAT, ID_MODE, ID_EXC, ID_EXADD, ID_EXDEL, ID_ROT, ID_ORDER, ID_SRC, ID_FAV, ID_REN, ID_NEXT, ID_SEARCH };
 static HWND list, combo, ctrls[7];
 static HIMAGELIST thumbs;
 static HFONT font, title;
@@ -56,7 +63,7 @@ struct Notify : IMFMediaEngineNotify {
 
 struct Screen {
     HMONITOR mon; RECT area, work; HWND video; IMFMediaEngine* engine;
-    wchar_t file[MAX_PATH]; bool covered, gone; ULONGLONG since; double pos; Notify notify;
+    wchar_t file[MAX_PATH]; bool covered, gone; ULONGLONG changed; ULONGLONG since; double pos; Notify notify;
 };
 static Screen sc[8];
 static int count;
@@ -198,7 +205,7 @@ static void Detect() {
         if (count == 8) return FALSE;
         Screen& s = sc[count];
         MONITORINFO m = { sizeof m }; GetMonitorInfoW(h, &m);
-        s.mon = h; s.area = m.rcMonitor; s.work = m.rcWork; s.since = 0; s.pos = 0; s.covered = s.gone = false;
+        s.mon = h; s.area = m.rcMonitor; s.work = m.rcWork; s.since = 0; s.pos = 0; s.covered = s.gone = false; s.changed = GetTickCount64();
         s.notify.screen = count; s.file[0] = 0;
         DWORD n = sizeof s.file;
         if (RegGetValueW(HKEY_CURRENT_USER, KEY, ValueName(count), RRF_RT_REG_SZ, 0, s.file, &n)) {
@@ -262,21 +269,43 @@ static int Thumb(const wchar_t* path) {
     return i;
 }
 
-static void Refresh() {
-    ListView_DeleteAllItems(list); ImageList_RemoveAll(thumbs);
+static bool IsFav(const wchar_t* n) {
+    wchar_t k[MAX_PATH + 3]; swprintf(k, MAX_PATH + 3, L"|%ls|", n);
+    return StrStrIW(favs, k) != nullptr;
+}
+static void SetFav(const wchar_t* n, bool on) {
+    wchar_t k[MAX_PATH + 3]; swprintf(k, MAX_PATH + 3, L"|%ls|", n);
+    wchar_t* p = StrStrIW(favs, k);
+    if (p && !on) memmove(p + 1, p + wcslen(k), (wcslen(p + wcslen(k)) + 1) * 2);
+    if (!p && on && wcslen(favs) + wcslen(n) + 2 < 8192) { wcscat(favs, n); wcscat(favs, L"|"); }
+    RegSetKeyValueW(HKEY_CURRENT_USER, KEY, L"Favs", REG_SZ, favs, (lstrlenW(favs) + 1) * 2);
+}
+
+static std::vector<std::wstring> Videos() {
+    std::vector<std::wstring> v;
     wchar_t pat[MAX_PATH + 8]; wsprintfW(pat, L"%s\\*", folder);
     WIN32_FIND_DATAW d; HANDLE h = FindFirstFileW(pat, &d);
-    if (h == INVALID_HANDLE_VALUE) return;
+    if (h == INVALID_HANDLE_VALUE) return v;
     do {
         const wchar_t* x = wcsrchr(d.cFileName, L'.');
-        if (x && (!lstrcmpiW(x, L".mp4") || !lstrcmpiW(x, L".mov") || !lstrcmpiW(x, L".wmv") || !lstrcmpiW(x, L".m4v"))) {
-            wchar_t full[MAX_PATH]; swprintf(full, MAX_PATH, L"%ls\\%ls", folder, d.cFileName);
-            LVITEMW it = {}; it.mask = LVIF_TEXT | LVIF_IMAGE; it.iItem = ListView_GetItemCount(list);
-            it.pszText = d.cFileName; it.iImage = Thumb(full);
-            SendMessageW(list, LVM_INSERTITEMW, 0, (LPARAM)&it);
-        }
+        if (x && (!lstrcmpiW(x, L".mp4") || !lstrcmpiW(x, L".mov") || !lstrcmpiW(x, L".wmv") || !lstrcmpiW(x, L".m4v")))
+            v.push_back(d.cFileName);
     } while (FindNextFileW(h, &d));
     FindClose(h);
+    return v;
+}
+
+static void Refresh() {
+    ListView_DeleteAllItems(list);
+    wchar_t q[128] = L""; GetWindowTextW(search, q, 128);
+    for (auto& name : Videos()) {
+        if (q[0] && !StrStrIW(name.c_str(), q)) continue;
+        if (!cache.count(name)) cache[name] = Thumb((std::wstring(folder) + L"\\" + name).c_str());
+        std::wstring label = (IsFav(name.c_str()) ? L"★ " : L"") + name;
+        LVITEMW it = {}; it.mask = LVIF_TEXT | LVIF_IMAGE; it.iItem = ListView_GetItemCount(list);
+        it.pszText = &label[0]; it.iImage = cache[name];
+        SendMessageW(list, LVM_INSERTITEMW, 0, (LPARAM)&it);
+    }
 }
 
 static bool Selected(wchar_t* out) {
@@ -285,14 +314,75 @@ static bool Selected(wchar_t* out) {
     wchar_t name[MAX_PATH] = L"";
     LVITEMW it = {}; it.pszText = name; it.cchTextMax = MAX_PATH;
     SendMessageW(list, LVM_GETITEMTEXTW, i, (LPARAM)&it);
-    return swprintf(out, MAX_PATH, L"%ls\\%ls", folder, name) > 0;
+    return swprintf(out, MAX_PATH, L"%ls\\%ls", folder, wcsncmp(name, L"★ ", 2) ? name : name + 2) > 0;
 }
 
 static void Assign(int i, const wchar_t* f) {
     Screen& s = sc[i];
-    Stop(s); s.pos = 0; s.since = 0; lstrcpyW(s.file, f);
+    Stop(s); s.pos = 0; s.since = 0; s.changed = GetTickCount64(); lstrcpyW(s.file, f);
     if (!f[0] && IsWindow(s.video)) { DestroyWindow(s.video); s.video = nullptr; }
     RegSetKeyValueW(HKEY_CURRENT_USER, KEY, ValueName(i), REG_SZ, f, (lstrlenW(f) + 1) * 2);
+}
+
+static void CopyIn(const wchar_t* from) {
+    wchar_t to[MAX_PATH + 1] = {}; lstrcpyW(to, folder);
+    SHFILEOPSTRUCTW op = {};
+    op.hwnd = ctl; op.wFunc = FO_COPY; op.pFrom = from; op.pTo = to;
+    op.fFlags = FOF_RENAMEONCOLLISION;
+    SHFileOperationW(&op);
+    Refresh();
+}
+
+static void Drop(HDROP d) {
+    std::wstring from;
+    wchar_t f[MAX_PATH];
+    UINT n = DragQueryFileW(d, 0xFFFFFFFF, nullptr, 0);
+    for (UINT i = 0; i < n; i++) {
+        if (!DragQueryFileW(d, i, f, MAX_PATH)) continue;
+        const wchar_t* x = PathFindExtensionW(f);
+        if (!lstrcmpiW(x, L".mp4") || !lstrcmpiW(x, L".mov") || !lstrcmpiW(x, L".wmv") || !lstrcmpiW(x, L".m4v")) { from += f; from += L'\0'; }
+    }
+    DragFinish(d);
+    if (!from.empty()) CopyIn(from.c_str());
+}
+
+static void Next(int i) {
+    std::vector<std::wstring> v;
+    for (auto& n : Videos()) if (!favOnly || IsFav(n.c_str())) v.push_back(n);
+    if (v.empty()) return;
+    int cur = -1, k = (int)v.size();
+    for (int j = 0; j < k; j++) if (!lstrcmpiW(v[j].c_str(), PathFindFileNameW(sc[i].file))) cur = j;
+    int nx = (cur + 1) % k;
+    if (randomOrder && k > 1) do nx = rand() % k; while (nx == cur);
+    if (nx == cur) { sc[i].changed = GetTickCount64(); return; }
+    Assign(i, (std::wstring(folder) + L"\\" + v[nx]).c_str());
+}
+
+static void NextAll() { for (int i = 0; i < count; i++) Next(i); userPause = false; Apply(); }
+
+// Change de fond seulement quand il est visible
+static void Rotate() {
+    if (!rotMin) return;
+    for (int i = 0; i < count; i++)
+        if (sc[i].engine && !sc[i].engine->IsPaused() && GetTickCount64() - sc[i].changed >= rotMin * 60000ULL) Next(i);
+}
+
+static bool Rename(int item, const wchar_t* text) {
+    ListView_SetItemState(list, item, LVIS_SELECTED, LVIS_SELECTED);
+    wchar_t old[MAX_PATH], now[MAX_PATH];
+    if (!text || !*text || wcspbrk(text, L"\\/:*?\"<>|") || !Selected(old)) return false;
+    swprintf(now, MAX_PATH, L"%ls\\%ls%ls", folder, text, PathFindExtensionW(old));
+    bool used[8] = {};
+    for (int i = 0; i < count; i++) if ((used[i] = !lstrcmpiW(old, sc[i].file))) Stop(sc[i]);
+    bool ok = MoveFileW(old, now);
+    for (int i = 0; i < count; i++) if (used[i]) Assign(i, ok ? now : old);
+    if (ok) {
+        std::wstring o = PathFindFileNameW(old);
+        if (IsFav(o.c_str())) { SetFav(o.c_str(), false); SetFav(PathFindFileNameW(now), true); }
+        cache.erase(o);
+    }
+    Apply();
+    return ok;
 }
 
 // Copie les videos choisies dans Videos\FondAnime
@@ -312,12 +402,7 @@ static void Add() {
         n += k + 1;
     }
     from[n] = 0;
-    wchar_t to[MAX_PATH + 1] = {}; lstrcpyW(to, folder);
-    SHFILEOPSTRUCTW op = {};
-    op.hwnd = ctl; op.wFunc = FO_COPY; op.pFrom = from; op.pTo = to;
-    op.fFlags = FOF_RENAMEONCOLLISION;
-    SHFileOperationW(&op);
-    Refresh();
+    CopyIn(from);
 }
 
 static void Use() {
@@ -336,6 +421,7 @@ static void Remove() {
     SHFILEOPSTRUCTW op = {};
     op.hwnd = ctl; op.wFunc = FO_DELETE; op.pFrom = f; op.fFlags = FOF_ALLOWUNDO;
     SHFileOperationW(&op);
+    cache.erase(PathFindFileNameW(f));
     Refresh();
 }
 
@@ -345,7 +431,10 @@ static void Layout() {
     RECT r; GetClientRect(ctl, &r);
     int m = S(20), bh = S(36), top = S(78), y = r.bottom - m - bh;
     MoveWindow(combo, r.right - m - S(240), S(24), S(240), S(300), TRUE);
-    MoveWindow(list, m, top, r.right - 2 * m, y - top - S(16), TRUE);
+    MoveWindow(search, m, top + S(5), r.right - 2 * m - S(232), S(24), TRUE);
+    MoveWindow(favBtn, r.right - m - S(220), top, S(106), S(32), TRUE);
+    MoveWindow(renBtn, r.right - m - S(106), top, S(106), S(32), TRUE);
+    MoveWindow(list, m, top + S(42), r.right - 2 * m, y - top - S(58), TRUE);
     MoveWindow(ctrls[0], m, y, S(110), bh, TRUE);
     MoveWindow(ctrls[2], m + S(118), y, S(100), bh, TRUE);
     MoveWindow(ctrls[3], m + S(226), y, S(90), bh, TRUE);
@@ -396,6 +485,9 @@ static void LoadSettings() {
     threshold = Get(L"Threshold", 90); delaySec = Get(L"Delay", 30);
     battery = Get(L"Battery", 1); mode = Get(L"Mode", 0);
     DWORD n = sizeof except;
+    rotMin = Get(L"Rotate", 0); randomOrder = Get(L"Random", 0); favOnly = Get(L"FavOnly", 0);
+    DWORD fn = sizeof favs;
+    if (RegGetValueW(HKEY_CURRENT_USER, KEY, L"Favs", RRF_RT_REG_SZ, 0, favs, &fn)) lstrcpyW(favs, L"|");
     if (RegGetValueW(HKEY_CURRENT_USER, KEY, L"Except", RRF_RT_REG_SZ, 0, except, &n)) lstrcpyW(except, L"|");
 }
 
@@ -411,7 +503,7 @@ static void SaveExceptions() {
     RegSetKeyValueW(HKEY_CURRENT_USER, KEY, L"Except", REG_SZ, except, (lstrlenW(except) + 1) * 2);
 }
 
-static const DWORD TH[] = {75, 90, 100}, DL[] = {10, 30, 120, 0};
+static const DWORD TH[] = {75, 90, 100}, DL[] = {10, 30, 120, 0}, RT[] = {0, 5, 15, 60};
 
 static HWND Child(const wchar_t* cls, const wchar_t* text, DWORD style, int id, int x, int y, int w, int h) {
     HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, S(x), S(y), S(w), S(h), cfg, (HMENU)(INT_PTR)id, inst, nullptr);
@@ -444,6 +536,12 @@ static LRESULT CALLBACK CfgProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             if (id == ID_BAT) Set(L"Battery", battery = !i);
             if (id == ID_MODE) { Set(L"Mode", mode = i); for (int k = 0; k < count; k++) Fit(sc[k]); }
         }
+        if (HIWORD(wp) == CBN_SELCHANGE && id >= ID_ROT && id <= ID_SRC) {
+            int i = (int)SendMessageW((HWND)lp, CB_GETCURSEL, 0, 0);
+            if (id == ID_ROT) { Set(L"Rotate", rotMin = RT[i]); for (int k = 0; k < count; k++) sc[k].changed = GetTickCount64(); }
+            if (id == ID_ORDER) Set(L"Random", randomOrder = i);
+            if (id == ID_SRC) Set(L"FavOnly", favOnly = i);
+        }
         if (id == ID_EXADD) {
             wchar_t f[MAX_PATH] = L"";
             OPENFILENAMEW o = { sizeof o };
@@ -462,7 +560,7 @@ static LRESULT CALLBACK CfgProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
 
 static void Settings() {
     if (cfg) { SetForegroundWindow(cfg); return; }
-    RECT r = {0, 0, S(450), S(430)};
+    RECT r = {0, 0, S(450), S(556)};
     AdjustWindowRect(&r, WS_CAPTION | WS_SYSMENU, FALSE);
     cfg = CreateWindowExW(0, L"FondCfg", L"Paramètres", WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
                           r.right - r.left, r.bottom - r.top, ctl, nullptr, inst, nullptr);
@@ -471,15 +569,18 @@ static void Settings() {
     Choice(ID_DELAY, 62, L"Libérer la mémoire après", L"10 secondes\0" L"30 secondes\0" L"2 minutes\0" L"Jamais\0", delaySec == 10 ? 0 : delaySec == 120 ? 2 : delaySec == 0 ? 3 : 1);
     Choice(ID_BAT, 104, L"Pause sur batterie", L"Oui\0" L"Non\0", !battery);
     Choice(ID_MODE, 146, L"Affichage de l'image", L"Remplir\0" L"Ajuster\0", mode);
-    Child(L"STATIC", L"Toujours mettre en pause quand ces applications sont au premier plan :", 0, 0, 20, 196, 410, 40);
-    exlist = Child(L"LISTBOX", L"", WS_VSCROLL | LBS_NOINTEGRALHEIGHT, ID_EXC, 20, 240, 410, 126);
+    Choice(ID_ROT, 188, L"Changer de fond", L"Jamais\0" L"Toutes les 5 min\0" L"Toutes les 15 min\0" L"Toutes les heures\0", rotMin == 5 ? 1 : rotMin == 15 ? 2 : rotMin == 60 ? 3 : 0);
+    Choice(ID_ORDER, 230, L"Ordre", L"Alphabétique\0" L"Aléatoire\0", randomOrder);
+    Choice(ID_SRC, 272, L"Fonds utilisés", L"Tous\0" L"Favoris seulement\0", favOnly);
+    Child(L"STATIC", L"Toujours mettre en pause quand ces applications sont au premier plan :", 0, 0, 20, 322, 410, 40);
+    exlist = Child(L"LISTBOX", L"", WS_VSCROLL | LBS_NOINTEGRALHEIGHT, ID_EXC, 20, 366, 410, 126);
     SetWindowTheme(exlist, L"DarkMode_Explorer", nullptr);
     for (wchar_t* p = except + 1; *p; ) {
         wchar_t* e = wcschr(p, L'|'); if (!e) break;
         *e = 0; SendMessageW(exlist, LB_ADDSTRING, 0, (LPARAM)p); *e = L'|'; p = e + 1;
     }
-    Child(L"BUTTON", L"+ Ajouter", BS_OWNERDRAW | WS_TABSTOP, ID_EXADD, 20, 378, 120, 34);
-    Child(L"BUTTON", L"Retirer", BS_OWNERDRAW | WS_TABSTOP, ID_EXDEL, 150, 378, 100, 34);
+    Child(L"BUTTON", L"+ Ajouter", BS_OWNERDRAW | WS_TABSTOP, ID_EXADD, 20, 504, 120, 34);
+    Child(L"BUTTON", L"Retirer", BS_OWNERDRAW | WS_TABSTOP, ID_EXDEL, 150, 504, 100, 34);
     ShowWindow(cfg, SW_SHOW);
 }
 
@@ -493,7 +594,7 @@ static void BuildUi() {
     SetWindowTheme(combo, L"DarkMode_CFD", nullptr);
     SendMessageW(combo, WM_SETFONT, (WPARAM)font, TRUE);
     thumbs = ImageList_Create(S(208), S(117), ILC_COLOR32, 16, 16);
-    list = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_ICON | LVS_SINGLESEL | LVS_AUTOARRANGE | LVS_SHOWSELALWAYS,
+    list = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_ICON | LVS_SINGLESEL | LVS_AUTOARRANGE | LVS_SHOWSELALWAYS | LVS_EDITLABELS,
                            0, 0, 0, 0, ctl, (HMENU)ID_LIST, inst, nullptr);
     SetWindowTheme(list, L"DarkMode_Explorer", nullptr);
     SendMessageW(list, WM_SETFONT, (WPARAM)font, TRUE);
@@ -502,6 +603,12 @@ static void BuildUi() {
     ListView_SetIconSpacing(list, S(230), S(170));
     ListView_SetBkColor(list, PANEL); ListView_SetTextBkColor(list, PANEL); ListView_SetTextColor(list, TXT);
     ctrls[6] = CreateWindowExW(0, L"BUTTON", L"Paramètres", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0, ctl, (HMENU)ID_CFG, inst, nullptr);
+    search = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0, 0, 0, ctl, (HMENU)ID_SEARCH, inst, nullptr);
+    SendMessageW(search, WM_SETFONT, (WPARAM)font, TRUE);
+    SendMessageW(search, 0x1501 /* EM_SETCUEBANNER */, TRUE, (LPARAM)L"Rechercher un fond…");
+    favBtn = CreateWindowExW(0, L"BUTTON", L"★ Favori", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0, ctl, (HMENU)ID_FAV, inst, nullptr);
+    renBtn = CreateWindowExW(0, L"BUTTON", L"Renommer", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0, ctl, (HMENU)ID_REN, inst, nullptr);
+    DragAcceptFiles(ctl, TRUE);
     for (int i = 0; i < 6; i++)
         ctrls[i] = CreateWindowExW(0, L"BUTTON", t[i], WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                    0, 0, 0, 0, ctl, (HMENU)(INT_PTR)id[i], inst, nullptr);
@@ -522,6 +629,7 @@ static void ToggleBoot() {
 static void Menu() {
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, 0, ID_OPEN, L"Ouvrir la bibliothèque");
+    AppendMenuW(m, 0, ID_NEXT, L"Fond suivant\tCtrl+Alt+N");
     AppendMenuW(m, userPause ? MF_CHECKED : 0, ID_PAUSE, L"Pause");
     AppendMenuW(m, Boot() ? MF_CHECKED : 0, ID_BOOT, L"Lancer au démarrage");
     AppendMenuW(m, 0, ID_QUIT, L"Quitter");
@@ -529,6 +637,7 @@ static void Menu() {
     int c = TrackPopupMenu(m, TPM_RETURNCMD, p.x, p.y, 0, ctl, nullptr);
     DestroyMenu(m);
     if (c == ID_OPEN) Show();
+    if (c == ID_NEXT) NextAll();
     if (c == ID_PAUSE) { userPause = !userPause; Apply(); InvalidateRect(ctrls[4], nullptr, TRUE); }
     if (c == ID_BOOT) ToggleBoot();
     if (c == ID_QUIT) DestroyWindow(ctl);
@@ -541,12 +650,18 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     case WM_TRAY: if (lp == WM_RBUTTONUP) Menu(); if (lp == WM_LBUTTONUP) Show(); return 0;
     case WM_SIZE: Layout(); return 0;
     case WM_PAINT: Paint(); return 0;
+    case WM_DROPFILES: Drop((HDROP)wp); return 0;
+    case WM_HOTKEY: NextAll(); return 0;
+    case WM_CTLCOLOREDIT: SetTextColor((HDC)wp, TXT); SetBkColor((HDC)wp, PANEL); SetDCBrushColor((HDC)wp, PANEL); return (LRESULT)GetStockObject(DC_BRUSH);
     case WM_DRAWITEM: DrawButton((DRAWITEMSTRUCT*)lp); return TRUE;
     case WM_GETMINMAXINFO: ((MINMAXINFO*)lp)->ptMinTrackSize = { S(800), S(480) }; return 0;
     case WM_CLOSE: ShowWindow(w, SW_HIDE); return 0;
     case WM_COMMAND:
         switch (LOWORD(wp)) {
         case ID_CFG: Settings(); break;
+        case ID_SEARCH: if (HIWORD(wp) == EN_CHANGE || !lp) Refresh(); break;
+        case ID_FAV: { wchar_t f[MAX_PATH]; if (Selected(f)) { const wchar_t* n = PathFindFileNameW(f); SetFav(n, !IsFav(n)); Refresh(); } break; }
+        case ID_REN: { int i = ListView_GetNextItem(list, -1, LVNI_SELECTED); if (i >= 0) { SetFocus(list); SendMessageW(list, LVM_EDITLABELW, i, 0); } break; }
         case ID_ADD: Add(); break;
         case ID_APPLY: Use(); break;
         case ID_DEL: Remove(); break;
@@ -557,8 +672,19 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_META: if ((int)wp < count && sc[wp].engine) { Fit(sc[wp]); if (sc[wp].pos > 0) sc[wp].engine->SetCurrentTime(sc[wp].pos); } Apply(); return 0;
     case WM_FAIL: MessageBoxW(w, L"Vidéo illisible. Utilise un MP4 en H.264.", L"FondAnime", MB_ICONWARNING); return 0;
-    case WM_TIMER: excluded = Excluded(); for (int i = 0; i < count; i++) Hidden(sc[i].work, sc[i].covered, sc[i].gone); Apply(); return 0;
-    case WM_NOTIFY: if (((NMHDR*)lp)->hwndFrom == list && ((NMHDR*)lp)->code == (UINT)NM_DBLCLK) Use(); return 0;
+    case WM_TIMER: Rotate(); excluded = Excluded(); for (int i = 0; i < count; i++) Hidden(sc[i].work, sc[i].covered, sc[i].gone); Apply(); return 0;
+    case WM_NOTIFY:
+        if (((NMHDR*)lp)->code == (UINT)LVN_BEGINLABELEDITW) {
+            wchar_t f[MAX_PATH];
+            if (Selected(f)) { PathRemoveExtensionW(f); SetWindowTextW(ListView_GetEditControl(list), PathFindFileNameW(f)); }
+            return FALSE;
+        }
+        if (((NMHDR*)lp)->code == (UINT)LVN_ENDLABELEDITW) {
+            NMLVDISPINFOW* d = (NMLVDISPINFOW*)lp;
+            if (d->item.pszText && Rename(d->item.iItem, d->item.pszText)) PostMessageW(w, WM_COMMAND, ID_SEARCH, 0);
+            return FALSE;
+        }
+        if (((NMHDR*)lp)->hwndFrom == list && ((NMHDR*)lp)->code == (UINT)NM_DBLCLK) Use(); return 0;
     case WM_SETTINGCHANGE: if (wp == SPI_SETWORKAREA) Detect(); return 0;
     case WM_WTSSESSION_CHANGE:
         if (wp == WTS_SESSION_LOCK) locked = true;
@@ -602,6 +728,8 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR cmd, int) {
     WTSRegisterSessionNotification(ctl, NOTIFY_FOR_THIS_SESSION);
     RegisterPowerSettingNotification(ctl, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
     SetTimer(ctl, 1, 1000, nullptr);
+    RegisterHotKey(ctl, 1, MOD_CONTROL | MOD_ALT | 0x4000, 'N');
+    srand(GetTickCount());
     INITCOMMONCONTROLSEX ic = { sizeof ic, ICC_LISTVIEW_CLASSES }; InitCommonControlsEx(&ic);
     PWSTR v = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Videos, 0, nullptr, &v))) {

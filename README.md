@@ -15,6 +15,9 @@ Pause si les fenêtres cachent au moins 90 % du bureau, sur batterie, session ve
 
 Ces réglages se changent dans **Paramètres**.
 
+## Bibliothèque
+Glisser des vidéos dans la fenêtre pour les ajouter. **★ Favori**, **Renommer** et la recherche gèrent la liste. La rotation se règle dans **Paramètres**. **Ctrl+Alt+N** passe au fond suivant.
+
 ## Formats
 MP4, M4V, MOV, WMV (selon les codecs installés). Conseillé : H.264, résolution de l'écran, 30 images/s.
 
