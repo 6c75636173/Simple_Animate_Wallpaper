@@ -1,5 +1,10 @@
 # Suivi des mises à jour
 
+## 1.8.0 - 30/12/2026
+- Ajout : images JPG/PNG et GIF animés.
+- Ajout : fondu entre les fonds, fonds jour, nuit et batterie.
+- La 1.7 (conversion des vidéos) est reportée.
+
 ## 1.6.0 - 30/12/2026
 - Ajout : rotation automatique (tous ou favoris, ordre alphabétique ou aléatoire).
 - Ajout : favoris, recherche, renommage, glisser-déposer.

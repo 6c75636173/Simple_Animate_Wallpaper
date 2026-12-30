@@ -10,6 +10,7 @@
 #include <map>
 #include <string>
 #include <vector>
+#include <gdiplus.h>
 #include <knownfolders.h>
 #include <stdio.h>
 #include <wchar.h>
@@ -37,7 +38,10 @@ static bool userPause, locked, screenOff;
 static NOTIFYICONDATAW nid;
 static const wchar_t* KEY = L"Software\\FondAnime";
 static const wchar_t* RUN = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-enum { WM_TRAY = WM_APP, WM_META, WM_FAIL, ID_OPEN = 1, ID_PAUSE, ID_BOOT, ID_QUIT, ID_ADD, ID_APPLY, ID_DEL, ID_DIR, ID_LIST, ID_CFG, ID_TH, ID_DELAY, ID_BAT, ID_MODE, ID_EXC, ID_EXADD, ID_EXDEL, ID_ROT, ID_ORDER, ID_SRC, ID_FAV, ID_REN, ID_NEXT, ID_SEARCH };
+enum { WM_TRAY = WM_APP, WM_META, WM_FAIL, ID_OPEN = 1, ID_PAUSE, ID_BOOT, ID_QUIT, ID_ADD, ID_APPLY, ID_DEL, ID_DIR, ID_LIST, ID_CFG, ID_TH, ID_DELAY, ID_BAT, ID_MODE, ID_EXC, ID_EXADD, ID_EXDEL, ID_ROT, ID_ORDER, ID_SRC, ID_FAV, ID_REN, ID_NEXT, ID_SEARCH, ID_FADE, ID_DAY, ID_NIGHT, ID_BATIMG, WM_READY = WM_APP + 9 };
+static DWORD fade = 1;
+static wchar_t special[3][MAX_PATH]; // jour, nuit, batterie
+static const wchar_t* SPECIAL[] = {L"Day", L"Night", L"BatteryImg"};
 static HWND list, combo, ctrls[7];
 static HIMAGELIST thumbs;
 static HFONT font, title;
@@ -56,6 +60,7 @@ struct Notify : IMFMediaEngineNotify {
     STDMETHODIMP_(ULONG) Release() { return 1; }
     STDMETHODIMP EventNotify(DWORD e, DWORD_PTR, DWORD) {
         if (e == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA) PostMessageW(ctl, WM_META, screen, 0);
+        if (e == MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY) PostMessageW(ctl, WM_READY, screen, 0);
         if (e == MF_MEDIA_ENGINE_EVENT_ERROR) PostMessageW(ctl, WM_FAIL, screen, 0);
         return S_OK;
     }
@@ -63,7 +68,9 @@ struct Notify : IMFMediaEngineNotify {
 
 struct Screen {
     HMONITOR mon; RECT area, work; HWND video; IMFMediaEngine* engine;
-    wchar_t file[MAX_PATH]; bool covered, gone; ULONGLONG changed; ULONGLONG since; double pos; Notify notify;
+    wchar_t file[MAX_PATH]; bool covered, gone; ULONGLONG changed;
+    wchar_t shown[MAX_PATH]; IMFMediaEngine* oldEngine; HWND oldVideo; int alpha; bool ready, stopped;
+    Gdiplus::Image* img; UINT frames, frame; ULONGLONG started, next; ULONGLONG since; double pos; Notify notify;
 };
 static Screen sc[8];
 static int count;
@@ -118,22 +125,120 @@ static void CreateVideoWindow(Screen& s) {
     HWND parent = modern ? progman : (worker ? worker : progman);
     int w = s.area.right - s.area.left, h = s.area.bottom - s.area.top;
     POINT o = {s.area.left, s.area.top}; ScreenToClient(parent, &o);
-    s.video = CreateWindowExW(modern ? WS_EX_LAYERED : 0, L"FondVideo", L"", WS_CHILD | WS_VISIBLE,
+    s.video = CreateWindowExW(modern || fade ? WS_EX_LAYERED : 0, L"FondVideo", L"", WS_CHILD | WS_VISIBLE,
                             o.x, o.y, w, h, parent, nullptr, inst, nullptr);
+    if (!modern && s.video) { if (fade) SetLayeredWindowAttributes(s.video, 0, 255, LWA_ALPHA); SetWindowPos(s.video, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
     if (modern && s.video) {
         SetLayeredWindowAttributes(s.video, 0, 255, LWA_ALPHA);
         SetWindowPos(s.video, defview, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 }
 
+static void EndFade(Screen& s) {
+    if (s.oldEngine) { s.oldEngine->Shutdown(); s.oldEngine->Release(); s.oldEngine = nullptr; }
+    if (s.oldVideo) { DestroyWindow(s.oldVideo); s.oldVideo = nullptr; }
+    if (s.video && s.alpha < 255) SetLayeredWindowAttributes(s.video, 0, 255, LWA_ALPHA);
+    s.alpha = 255;
+}
+
 static void Stop(Screen& s) {
+    EndFade(s);
     if (s.engine) { s.engine->Shutdown(); s.engine->Release(); s.engine = nullptr; }
+    delete s.img; s.img = nullptr;
+}
+
+static const wchar_t* Wanted(const Screen& s) {
+    SYSTEM_POWER_STATUS p; GetSystemPowerStatus(&p);
+    if (p.ACLineStatus == 0 && special[2][0]) return special[2];
+    SYSTEMTIME t; GetLocalTime(&t);
+    int k = t.wHour >= 8 && t.wHour < 20 ? 0 : 1;
+    return special[k][0] ? special[k] : s.file;
+}
+
+static bool IsImage(const wchar_t* f) {
+    const wchar_t* x = PathFindExtensionW(f);
+    return !lstrcmpiW(x, L".jpg") || !lstrcmpiW(x, L".jpeg") || !lstrcmpiW(x, L".png") || !lstrcmpiW(x, L".gif");
+}
+static bool IsMedia(const wchar_t* f) {
+    const wchar_t* x = PathFindExtensionW(f);
+    return IsImage(f) || !lstrcmpiW(x, L".mp4") || !lstrcmpiW(x, L".mov") || !lstrcmpiW(x, L".wmv") || !lstrcmpiW(x, L".m4v");
+}
+
+// Dessin des images et GIF
+static LRESULT CALLBACK ImageProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
+    if (m != WM_PAINT) return DefWindowProcW(w, m, wp, lp);
+    PAINTSTRUCT p; HDC dc = BeginPaint(w, &p);
+    for (int i = 0; i < count; i++) {
+        Screen& s = sc[i];
+        if (s.video != w || !s.img) continue;
+        RECT r; GetClientRect(w, &r);
+        float iw = (float)s.img->GetWidth(), ih = (float)s.img->GetHeight();
+        float a = r.right / iw, b = r.bottom / ih, k = (mode == 1) == (a < b) ? a : b;
+        Gdiplus::Bitmap buf(r.right, r.bottom, PixelFormat32bppPARGB);
+        Gdiplus::Graphics g(&buf);
+        g.Clear(Gdiplus::Color(0, 0, 0));
+        g.DrawImage(s.img, Gdiplus::RectF((r.right - iw * k) / 2, (r.bottom - ih * k) / 2, iw * k, ih * k));
+        Gdiplus::Graphics(dc).DrawImage(&buf, 0, 0);
+    }
+    EndPaint(w, &p);
+    return 0;
+}
+
+// Timer rapide actif seulement pendant un fondu ou un GIF
+static void Pace() {
+    bool need = false;
+    for (int i = 0; i < count; i++) need |= sc[i].alpha < 255 || (sc[i].img && sc[i].frames > 1 && !sc[i].stopped);
+    if (need) SetTimer(ctl, 2, 30, nullptr); else KillTimer(ctl, 2);
+}
+
+static void Animate() {
+    ULONGLONG now = GetTickCount64();
+    for (int i = 0; i < count; i++) {
+        Screen& s = sc[i];
+        if (s.alpha < 255 && (s.ready || now - s.started > 2000)) {
+            s.alpha = s.alpha + 15 > 255 ? 255 : s.alpha + 15;
+            SetLayeredWindowAttributes(s.video, 0, (BYTE)s.alpha, LWA_ALPHA);
+            if (s.alpha == 255) EndFade(s);
+        }
+        if (s.img && s.frames > 1 && !s.stopped && now >= s.next) {
+            s.frame = (s.frame + 1) % s.frames;
+            s.img->SelectActiveFrame(&Gdiplus::FrameDimensionTime, s.frame);
+            UINT n = s.img->GetPropertyItemSize(PropertyTagFrameDelay), ms = 100;
+            if (n) {
+                std::vector<BYTE> d(n); auto* it = (Gdiplus::PropertyItem*)d.data();
+                if (!s.img->GetPropertyItem(PropertyTagFrameDelay, n, it) && s.frame < it->length / 4) ms = ((UINT*)it->value)[s.frame] * 10;
+            }
+            s.next = now + (ms < 30 ? 100 : ms);
+            InvalidateRect(s.video, nullptr, FALSE);
+        }
+    }
+    Pace();
 }
 
 static void Play(Screen& s) {
-    Stop(s);
-    if (!s.file[0]) return;
+    const wchar_t* want = Wanted(s);
+    EndFade(s);
+    bool cross = fade && want[0] && IsWindow(s.video) && (s.engine || s.img);
+    if (cross) {
+        s.oldVideo = s.video; s.oldEngine = s.engine; s.engine = nullptr; s.video = nullptr;
+        if (s.oldEngine) s.oldEngine->Pause();
+    }
+    if (s.engine) { s.engine->Shutdown(); s.engine->Release(); s.engine = nullptr; }
+    delete s.img; s.img = nullptr;
+    if (!cross && s.video) { DestroyWindow(s.video); s.video = nullptr; }
+    if (lstrcmpiW(want, s.shown)) s.pos = 0;
+    lstrcpyW(s.shown, want);
+    if (!want[0]) return;
     if (!IsWindow(s.video)) CreateVideoWindow(s);
+    if (cross) { s.alpha = 0; s.ready = false; s.started = GetTickCount64(); SetLayeredWindowAttributes(s.video, 0, 0, LWA_ALPHA); }
+    if (IsImage(want)) {
+        s.img = new Gdiplus::Image(want);
+        if (s.img->GetLastStatus() != Gdiplus::Ok) { delete s.img; s.img = nullptr; return; }
+        GUID dim = Gdiplus::FrameDimensionTime;
+        s.frames = s.img->GetFrameCount(&dim); s.frame = 0; s.next = 0; s.ready = true;
+        InvalidateRect(s.video, nullptr, FALSE);
+        return;
+    }
     IMFMediaEngineClassFactory* f = nullptr; IMFAttributes* a = nullptr;
     if (FAILED(CoCreateInstance(CLSID_MFMediaEngineClassFactory, nullptr, CLSCTX_INPROC_SERVER,
                                 IID_IMFMediaEngineClassFactory, (void**)&f))) return;
@@ -145,7 +250,7 @@ static void Play(Screen& s) {
         s.engine->SetMuted(TRUE);
         s.engine->SetLoop(TRUE);
         s.engine->SetAutoPlay(TRUE);
-        BSTR u = SysAllocString(s.file);
+        BSTR u = SysAllocString(want);
         s.engine->SetSource(u);
         SysFreeString(u);
     }
@@ -185,10 +290,15 @@ static void Apply() {
             IDXGIDevice3* d = nullptr;
             if (SUCCEEDED(device->QueryInterface(IID_IDXGIDevice3, (void**)&d))) { d->Trim(); d->Release(); }
         }
-        if (!s.engine) { if (!unseen && s.file[0]) Play(s); continue; }
+        s.stopped = stop;
+        const wchar_t* want = Wanted(s);
+        if (!s.engine && !s.img) { if (!unseen && want[0]) Play(s); continue; }
+        if (!unseen && lstrcmpiW(want, s.shown)) Play(s);
+        if (!s.engine) continue;
         if (stop && !s.engine->IsPaused()) s.engine->Pause();
         if (!stop && s.engine->IsPaused()) s.engine->Play();
     }
+    Pace();
 }
 
 static void Clear() {
@@ -287,8 +397,7 @@ static std::vector<std::wstring> Videos() {
     WIN32_FIND_DATAW d; HANDLE h = FindFirstFileW(pat, &d);
     if (h == INVALID_HANDLE_VALUE) return v;
     do {
-        const wchar_t* x = wcsrchr(d.cFileName, L'.');
-        if (x && (!lstrcmpiW(x, L".mp4") || !lstrcmpiW(x, L".mov") || !lstrcmpiW(x, L".wmv") || !lstrcmpiW(x, L".m4v")))
+        if (IsMedia(d.cFileName))
             v.push_back(d.cFileName);
     } while (FindNextFileW(h, &d));
     FindClose(h);
@@ -320,7 +429,7 @@ static bool Selected(wchar_t* out) {
 static void Assign(int i, const wchar_t* f) {
     Screen& s = sc[i];
     Stop(s); s.pos = 0; s.since = 0; s.changed = GetTickCount64(); lstrcpyW(s.file, f);
-    if (!f[0] && IsWindow(s.video)) { DestroyWindow(s.video); s.video = nullptr; }
+    if (!Wanted(s)[0] && IsWindow(s.video)) { DestroyWindow(s.video); s.video = nullptr; }
     RegSetKeyValueW(HKEY_CURRENT_USER, KEY, ValueName(i), REG_SZ, f, (lstrlenW(f) + 1) * 2);
 }
 
@@ -339,8 +448,7 @@ static void Drop(HDROP d) {
     UINT n = DragQueryFileW(d, 0xFFFFFFFF, nullptr, 0);
     for (UINT i = 0; i < n; i++) {
         if (!DragQueryFileW(d, i, f, MAX_PATH)) continue;
-        const wchar_t* x = PathFindExtensionW(f);
-        if (!lstrcmpiW(x, L".mp4") || !lstrcmpiW(x, L".mov") || !lstrcmpiW(x, L".wmv") || !lstrcmpiW(x, L".m4v")) { from += f; from += L'\0'; }
+        if (IsMedia(f)) { from += f; from += L'\0'; }
     }
     DragFinish(d);
     if (!from.empty()) CopyIn(from.c_str());
@@ -364,7 +472,7 @@ static void NextAll() { for (int i = 0; i < count; i++) Next(i); userPause = fal
 static void Rotate() {
     if (!rotMin) return;
     for (int i = 0; i < count; i++)
-        if (sc[i].engine && !sc[i].engine->IsPaused() && GetTickCount64() - sc[i].changed >= rotMin * 60000ULL) Next(i);
+        if ((sc[i].engine || sc[i].img) && !sc[i].stopped && GetTickCount64() - sc[i].changed >= rotMin * 60000ULL) Next(i);
 }
 
 static bool Rename(int item, const wchar_t* text) {
@@ -374,7 +482,12 @@ static bool Rename(int item, const wchar_t* text) {
     swprintf(now, MAX_PATH, L"%ls\\%ls%ls", folder, text, PathFindExtensionW(old));
     bool used[8] = {};
     for (int i = 0; i < count; i++) if ((used[i] = !lstrcmpiW(old, sc[i].file))) Stop(sc[i]);
+    for (int i = 0; i < count; i++) if (!lstrcmpiW(old, sc[i].shown)) Stop(sc[i]);
     bool ok = MoveFileW(old, now);
+    for (int k = 0; k < 3; k++) if (ok && !lstrcmpiW(old, special[k])) {
+        lstrcpyW(special[k], now);
+        RegSetKeyValueW(HKEY_CURRENT_USER, KEY, SPECIAL[k], REG_SZ, special[k], (lstrlenW(special[k]) + 1) * 2);
+    }
     for (int i = 0; i < count; i++) if (used[i]) Assign(i, ok ? now : old);
     if (ok) {
         std::wstring o = PathFindFileNameW(old);
@@ -390,7 +503,7 @@ static void Add() {
     static wchar_t f[8192]; f[0] = 0;
     OPENFILENAMEW o = { sizeof o };
     o.hwndOwner = ctl; o.lpstrFile = f; o.nMaxFile = 8192;
-    o.lpstrFilter = L"Vidéos\0*.mp4;*.mov;*.wmv;*.m4v\0";
+    o.lpstrFilter = L"Fonds\0*.mp4;*.mov;*.wmv;*.m4v;*.gif;*.jpg;*.jpeg;*.png\0";
     o.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_ALLOWMULTISELECT | OFN_EXPLORER;
     if (!GetOpenFileNameW(&o)) return;
     static wchar_t from[32768]; int n = 0;
@@ -418,6 +531,10 @@ static void Remove() {
     wchar_t f[MAX_PATH + 1] = {};
     if (!Selected(f)) return;
     for (int i = 0; i < count; i++) if (!lstrcmpiW(f, sc[i].file)) Assign(i, L"");
+    for (int k = 0; k < 3; k++) if (!lstrcmpiW(f, special[k])) {
+        special[k][0] = 0; RegSetKeyValueW(HKEY_CURRENT_USER, KEY, SPECIAL[k], REG_SZ, L"", 2);
+    }
+    for (int i = 0; i < count; i++) if (!lstrcmpiW(f, sc[i].shown)) Stop(sc[i]);
     SHFILEOPSTRUCTW op = {};
     op.hwnd = ctl; op.wFunc = FO_DELETE; op.pFrom = f; op.fFlags = FOF_ALLOWUNDO;
     SHFileOperationW(&op);
@@ -457,7 +574,7 @@ static void DrawButton(const DRAWITEMSTRUCT* d) {
     SetDCBrushColor(dc, fill); SetDCPenColor(dc, focus ? DIM : fill);
     SelectObject(dc, GetStockObject(DC_BRUSH)); SelectObject(dc, GetStockObject(DC_PEN));
     RoundRect(dc, r.left, r.top, r.right, r.bottom, S(12), S(12));
-    wchar_t t[64]; GetWindowTextW(d->hwndItem, t, 64);
+    wchar_t t[128]; GetWindowTextW(d->hwndItem, t, 128);
     if (d->CtlID == ID_PAUSE) lstrcpyW(t, userPause ? L"Reprendre" : L"Pause");
     if (d->CtlID == ID_BOOT) lstrcpyW(t, Boot() ? L"Démarrage : oui" : L"Démarrage : non");
     SetBkMode(dc, TRANSPARENT); SetTextColor(dc, TXT); SelectObject(dc, font);
@@ -485,6 +602,8 @@ static void LoadSettings() {
     threshold = Get(L"Threshold", 90); delaySec = Get(L"Delay", 30);
     battery = Get(L"Battery", 1); mode = Get(L"Mode", 0);
     DWORD n = sizeof except;
+    fade = Get(L"Fade", 1);
+    for (int i = 0; i < 3; i++) { DWORD sn = sizeof special[i]; if (RegGetValueW(HKEY_CURRENT_USER, KEY, SPECIAL[i], RRF_RT_REG_SZ, 0, special[i], &sn)) special[i][0] = 0; }
     rotMin = Get(L"Rotate", 0); randomOrder = Get(L"Random", 0); favOnly = Get(L"FavOnly", 0);
     DWORD fn = sizeof favs;
     if (RegGetValueW(HKEY_CURRENT_USER, KEY, L"Favs", RRF_RT_REG_SZ, 0, favs, &fn)) lstrcpyW(favs, L"|");
@@ -519,6 +638,13 @@ static void Choice(int id, int y, const wchar_t* label, const wchar_t* items, in
     SendMessageW(c, CB_SETCURSEL, sel, 0);
 }
 
+static void SpecialText(int i) {
+    const wchar_t* t[] = {L"Jour (8h-20h)", L"Nuit (20h-8h)", L"Sur batterie"};
+    wchar_t b[MAX_PATH + 40];
+    swprintf(b, MAX_PATH + 40, L"%ls : %ls", t[i], special[i][0] ? PathFindFileNameW(special[i]) : L"choisir…");
+    SetDlgItemTextW(cfg, ID_DAY + i, b);
+}
+
 static LRESULT CALLBACK CfgProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     if (m == WM_DRAWITEM) { DrawButton((DRAWITEMSTRUCT*)lp); return TRUE; }
     if (m == WM_CTLCOLORSTATIC || m == WM_CTLCOLORLISTBOX) {
@@ -534,13 +660,26 @@ static LRESULT CALLBACK CfgProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             if (id == ID_TH) Set(L"Threshold", threshold = TH[i]);
             if (id == ID_DELAY) Set(L"Delay", delaySec = DL[i]);
             if (id == ID_BAT) Set(L"Battery", battery = !i);
-            if (id == ID_MODE) { Set(L"Mode", mode = i); for (int k = 0; k < count; k++) Fit(sc[k]); }
+            if (id == ID_MODE) { Set(L"Mode", mode = i); for (int k = 0; k < count; k++) { Fit(sc[k]); InvalidateRect(sc[k].video, nullptr, FALSE); } }
         }
         if (HIWORD(wp) == CBN_SELCHANGE && id >= ID_ROT && id <= ID_SRC) {
             int i = (int)SendMessageW((HWND)lp, CB_GETCURSEL, 0, 0);
             if (id == ID_ROT) { Set(L"Rotate", rotMin = RT[i]); for (int k = 0; k < count; k++) sc[k].changed = GetTickCount64(); }
             if (id == ID_ORDER) Set(L"Random", randomOrder = i);
             if (id == ID_SRC) Set(L"FavOnly", favOnly = i);
+        }
+        if (HIWORD(wp) == CBN_SELCHANGE && id == ID_FADE) Set(L"Fade", fade = !SendMessageW((HWND)lp, CB_GETCURSEL, 0, 0));
+        if (id >= ID_DAY && id <= ID_BATIMG) {
+            int i = id - ID_DAY;
+            if (special[i][0]) special[i][0] = 0;
+            else {
+                OPENFILENAMEW o = { sizeof o };
+                o.hwndOwner = w; o.lpstrFile = special[i]; o.nMaxFile = MAX_PATH; o.lpstrInitialDir = folder;
+                o.lpstrFilter = L"Fonds\0*.mp4;*.mov;*.wmv;*.m4v;*.gif;*.jpg;*.jpeg;*.png\0"; o.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+                if (!GetOpenFileNameW(&o)) special[i][0] = 0;
+            }
+            RegSetKeyValueW(HKEY_CURRENT_USER, KEY, SPECIAL[i], REG_SZ, special[i], (lstrlenW(special[i]) + 1) * 2);
+            SpecialText(i); Apply();
         }
         if (id == ID_EXADD) {
             wchar_t f[MAX_PATH] = L"";
@@ -560,7 +699,7 @@ static LRESULT CALLBACK CfgProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
 
 static void Settings() {
     if (cfg) { SetForegroundWindow(cfg); return; }
-    RECT r = {0, 0, S(450), S(556)};
+    RECT r = {0, 0, S(880), S(556)};
     AdjustWindowRect(&r, WS_CAPTION | WS_SYSMENU, FALSE);
     cfg = CreateWindowExW(0, L"FondCfg", L"Paramètres", WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
                           r.right - r.left, r.bottom - r.top, ctl, nullptr, inst, nullptr);
@@ -581,6 +720,13 @@ static void Settings() {
     }
     Child(L"BUTTON", L"+ Ajouter", BS_OWNERDRAW | WS_TABSTOP, ID_EXADD, 20, 504, 120, 34);
     Child(L"BUTTON", L"Retirer", BS_OWNERDRAW | WS_TABSTOP, ID_EXDEL, 150, 504, 100, 34);
+    Child(L"STATIC", L"Fondu entre les fonds", 0, 0, 460, 24, 220, 24);
+    HWND fc = Child(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, ID_FADE, 680, 20, 180, 200);
+    SetWindowTheme(fc, L"DarkMode_CFD", nullptr);
+    SendMessageW(fc, CB_ADDSTRING, 0, (LPARAM)L"Oui"); SendMessageW(fc, CB_ADDSTRING, 0, (LPARAM)L"Non");
+    SendMessageW(fc, CB_SETCURSEL, !fade, 0);
+    Child(L"STATIC", L"Fonds spéciaux, pour tous les écrans (cliquer à nouveau pour retirer) :", 0, 0, 460, 70, 400, 40);
+    for (int i = 0; i < 3; i++) { Child(L"BUTTON", L"", BS_OWNERDRAW | WS_TABSTOP, ID_DAY + i, 460, 116 + i * 46, 400, 36); SpecialText(i); }
     ShowWindow(cfg, SW_SHOW);
 }
 
@@ -672,7 +818,8 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_META: if ((int)wp < count && sc[wp].engine) { Fit(sc[wp]); if (sc[wp].pos > 0) sc[wp].engine->SetCurrentTime(sc[wp].pos); } Apply(); return 0;
     case WM_FAIL: MessageBoxW(w, L"Vidéo illisible. Utilise un MP4 en H.264.", L"FondAnime", MB_ICONWARNING); return 0;
-    case WM_TIMER: Rotate(); excluded = Excluded(); for (int i = 0; i < count; i++) Hidden(sc[i].work, sc[i].covered, sc[i].gone); Apply(); return 0;
+    case WM_READY: if ((int)wp < count) sc[wp].ready = true; return 0;
+    case WM_TIMER: if (wp == 2) { Animate(); return 0; } Rotate(); excluded = Excluded(); for (int i = 0; i < count; i++) Hidden(sc[i].work, sc[i].covered, sc[i].gone); Apply(); return 0;
     case WM_NOTIFY:
         if (((NMHDR*)lp)->code == (UINT)LVN_BEGINLABELEDITW) {
             wchar_t f[MAX_PATH];
@@ -708,6 +855,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR cmd, int) {
     SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     MFStartup(MF_VERSION);
+    ULONG_PTR gdi; Gdiplus::GdiplusStartupInput gin; Gdiplus::GdiplusStartup(&gdi, &gin, nullptr);
     if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
             D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr))) return 1;
@@ -715,7 +863,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR cmd, int) {
     if (SUCCEEDED(device->QueryInterface(IID_ID3D10Multithread, (void**)&mt))) { mt->SetMultithreadProtected(TRUE); mt->Release(); }
     UINT token; MFCreateDXGIDeviceManager(&token, &manager); manager->ResetDevice(device, token);
 
-    WNDCLASSW c = {}; c.hInstance = h; c.lpfnWndProc = DefWindowProcW; c.lpszClassName = L"FondVideo";
+    WNDCLASSW c = {}; c.hInstance = h; c.lpfnWndProc = ImageProc; c.lpszClassName = L"FondVideo";
     RegisterClassW(&c);
     c.lpfnWndProc = Proc; c.lpszClassName = L"FondCtl"; c.hbrBackground = CreateSolidBrush(BG); c.hIcon = LoadIconW(h, MAKEINTRESOURCEW(2)); c.hCursor = LoadCursorW(nullptr, IDC_ARROW); RegisterClassW(&c);
     c.lpfnWndProc = CfgProc; c.lpszClassName = L"FondCfg"; RegisterClassW(&c);
