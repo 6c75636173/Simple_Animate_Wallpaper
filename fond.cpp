@@ -1,4 +1,5 @@
 #define INITGUID
+#define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -38,7 +39,8 @@ static bool userPause, locked, screenOff;
 static NOTIFYICONDATAW nid;
 static const wchar_t* KEY = L"Software\\FondAnime";
 static const wchar_t* RUN = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-enum { WM_TRAY = WM_APP, WM_META, WM_FAIL, ID_OPEN = 1, ID_PAUSE, ID_BOOT, ID_QUIT, ID_ADD, ID_APPLY, ID_DEL, ID_DIR, ID_LIST, ID_CFG, ID_TH, ID_DELAY, ID_BAT, ID_MODE, ID_EXC, ID_EXADD, ID_EXDEL, ID_ROT, ID_ORDER, ID_SRC, ID_FAV, ID_REN, ID_NEXT, ID_SEARCH, ID_FADE, ID_DAY, ID_NIGHT, ID_BATIMG, WM_READY = WM_APP + 9 };
+enum { WM_TRAY = WM_APP, WM_META, WM_FAIL, ID_OPEN = 100, ID_PAUSE, ID_BOOT, ID_QUIT, ID_ADD, ID_APPLY, ID_DEL, ID_DIR, ID_LIST, ID_CFG, ID_TH, ID_DELAY, ID_BAT, ID_MODE, ID_EXC, ID_EXADD, ID_EXDEL, ID_ROT, ID_ORDER, ID_SRC, ID_FAV, ID_REN, ID_NEXT, ID_SEARCH, ID_FADE, ID_DAY, ID_NIGHT, ID_BATIMG, WM_READY = WM_APP + 9 };
+static const wchar_t* FILTER = L"Fonds\0*.mp4;*.mov;*.wmv;*.m4v;*.mkv;*.webm;*.gif;*.jpg;*.jpeg;*.png\0";
 static DWORD fade = 1;
 static wchar_t special[3][MAX_PATH]; // jour, nuit, batterie
 static const wchar_t* SPECIAL[] = {L"Day", L"Night", L"BatteryImg"};
@@ -51,7 +53,7 @@ static int S(int v) { return MulDiv(v, GetDpiForWindow(ctl), 96); }
 static wchar_t folder[MAX_PATH];
 
 struct Notify : IMFMediaEngineNotify {
-    int screen = 0;
+    int screen = 0; LONG gen = 0;
     STDMETHODIMP QueryInterface(REFIID r, void** p) {
         if (r == IID_IUnknown || r == IID_IMFMediaEngineNotify) { *p = this; return S_OK; }
         *p = nullptr; return E_NOINTERFACE;
@@ -59,9 +61,9 @@ struct Notify : IMFMediaEngineNotify {
     STDMETHODIMP_(ULONG) AddRef() { return 1; }
     STDMETHODIMP_(ULONG) Release() { return 1; }
     STDMETHODIMP EventNotify(DWORD e, DWORD_PTR, DWORD) {
-        if (e == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA) PostMessageW(ctl, WM_META, screen, 0);
-        if (e == MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY) PostMessageW(ctl, WM_READY, screen, 0);
-        if (e == MF_MEDIA_ENGINE_EVENT_ERROR) PostMessageW(ctl, WM_FAIL, screen, 0);
+        if (e == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA) PostMessageW(ctl, WM_META, screen, gen);
+        if (e == MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY) PostMessageW(ctl, WM_READY, screen, gen);
+        if (e == MF_MEDIA_ENGINE_EVENT_ERROR) PostMessageW(ctl, WM_FAIL, screen, gen);
         return S_OK;
     }
 };
@@ -70,7 +72,8 @@ struct Screen {
     HMONITOR mon; RECT area, work; HWND video; IMFMediaEngine* engine;
     wchar_t file[MAX_PATH]; bool covered, gone; ULONGLONG changed;
     wchar_t shown[MAX_PATH]; IMFMediaEngine* oldEngine; HWND oldVideo; int alpha; bool ready, stopped;
-    Gdiplus::Image* img; UINT frames, frame; ULONGLONG started, next; ULONGLONG since; double pos; Notify notify;
+    Gdiplus::Image* img; UINT frames, frame; ULONGLONG started, next; ULONGLONG since; double pos; bool failed;
+    Notify notify[2]; int slot; // un par moteur : l'ancien finit son fondu pendant que le nouveau charge
 };
 static Screen sc[8];
 static int count;
@@ -161,7 +164,7 @@ static bool IsImage(const wchar_t* f) {
 }
 static bool IsMedia(const wchar_t* f) {
     const wchar_t* x = PathFindExtensionW(f);
-    return IsImage(f) || !lstrcmpiW(x, L".mp4") || !lstrcmpiW(x, L".mov") || !lstrcmpiW(x, L".wmv") || !lstrcmpiW(x, L".m4v");
+    return IsImage(f) || !lstrcmpiW(x, L".mp4") || !lstrcmpiW(x, L".mov") || !lstrcmpiW(x, L".wmv") || !lstrcmpiW(x, L".m4v") || !lstrcmpiW(x, L".mkv") || !lstrcmpiW(x, L".webm");
 }
 
 // Dessin des images et GIF
@@ -215,9 +218,21 @@ static void Animate() {
     Pace();
 }
 
+// Signale un fond illisible sans bloquer, et n'y revient plus avant un changement de fond
+static void Fail(Screen& s) {
+    Stop(s);
+    if (IsWindow(s.video)) DestroyWindow(s.video);
+    s.video = nullptr; s.failed = true;
+    NOTIFYICONDATAW n = nid; n.uFlags = NIF_INFO; n.dwInfoFlags = NIIF_WARNING;
+    lstrcpyW(n.szInfoTitle, L"Fond illisible");
+    swprintf(n.szInfo, 256, L"%.120ls\nUtilise un MP4 en H.264.", PathFindFileNameW(s.shown));
+    Shell_NotifyIconW(NIM_MODIFY, &n);
+}
+
 static void Play(Screen& s) {
     const wchar_t* want = Wanted(s);
     EndFade(s);
+    s.failed = false;
     bool cross = fade && want[0] && IsWindow(s.video) && (s.engine || s.img);
     if (cross) {
         s.oldVideo = s.video; s.oldEngine = s.engine; s.engine = nullptr; s.video = nullptr;
@@ -233,20 +248,24 @@ static void Play(Screen& s) {
     if (cross) { s.alpha = 0; s.ready = false; s.started = GetTickCount64(); SetLayeredWindowAttributes(s.video, 0, 0, LWA_ALPHA); }
     if (IsImage(want)) {
         s.img = new Gdiplus::Image(want);
-        if (s.img->GetLastStatus() != Gdiplus::Ok) { delete s.img; s.img = nullptr; return; }
+        if (s.img->GetLastStatus() != Gdiplus::Ok) { delete s.img; s.img = nullptr; Fail(s); return; }
         GUID dim = Gdiplus::FrameDimensionTime;
         s.frames = s.img->GetFrameCount(&dim); s.frame = 0; s.next = 0; s.ready = true;
         InvalidateRect(s.video, nullptr, FALSE);
         return;
     }
+    static LONG gen = 0;
+    s.slot ^= 1; s.notify[s.slot].gen = ++gen;
+    s.failed = true;
     IMFMediaEngineClassFactory* f = nullptr; IMFAttributes* a = nullptr;
     if (FAILED(CoCreateInstance(CLSID_MFMediaEngineClassFactory, nullptr, CLSCTX_INPROC_SERVER,
                                 IID_IMFMediaEngineClassFactory, (void**)&f))) return;
     MFCreateAttributes(&a, 3);
-    a->SetUnknown(MF_MEDIA_ENGINE_CALLBACK, &s.notify);
+    a->SetUnknown(MF_MEDIA_ENGINE_CALLBACK, &s.notify[s.slot]);
     a->SetUnknown(MF_MEDIA_ENGINE_DXGI_MANAGER, manager);
     a->SetUINT64(MF_MEDIA_ENGINE_PLAYBACK_HWND, (UINT64)(ULONG_PTR)s.video);
     if (SUCCEEDED(f->CreateInstance(0, a, &s.engine))) {
+        s.failed = false;
         s.engine->SetMuted(TRUE);
         s.engine->SetLoop(TRUE);
         s.engine->SetAutoPlay(TRUE);
@@ -276,7 +295,14 @@ static bool Excluded() {
 }
 
 // Pause, puis liberation de la video apres 30 s cachee
+// Creer une fenetre dans le bureau laisse entrer des messages systeme : sans garde, un fond serait cree en double
+static bool busy, redetect;
+static bool DeviceOk();
+static void Detect();
 static void Apply() {
+    if (busy) return;
+    busy = true;
+    if (!DeviceOk()) { busy = false; return; }
     SYSTEM_POWER_STATUS p; GetSystemPowerStatus(&p);
     for (int i = 0; i < count; i++) {
         Screen& s = sc[i];
@@ -291,14 +317,36 @@ static void Apply() {
             if (SUCCEEDED(device->QueryInterface(IID_IDXGIDevice3, (void**)&d))) { d->Trim(); d->Release(); }
         }
         s.stopped = stop;
+        if (s.video && !IsWindow(s.video)) { Stop(s); s.video = nullptr; } // bureau recree par l'Explorateur
         const wchar_t* want = Wanted(s);
-        if (!s.engine && !s.img) { if (!unseen && want[0]) Play(s); continue; }
-        if (!unseen && lstrcmpiW(want, s.shown)) Play(s);
+        if ((!unseen || !want[0]) && (lstrcmpiW(want, s.shown) || (!s.engine && !s.img && !s.failed && s.shown[0]))) Play(s);
         if (!s.engine) continue;
         if (stop && !s.engine->IsPaused()) s.engine->Pause();
         if (!stop && s.engine->IsPaused()) s.engine->Play();
     }
+    busy = false;
     Pace();
+    if (redetect) { redetect = false; Detect(); }
+}
+
+static bool CreateDevice() {
+    const UINT fl = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, fl, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr))) return false;
+    ID3D10Multithread* mt = nullptr;
+    if (SUCCEEDED(device->QueryInterface(IID_ID3D10Multithread, (void**)&mt))) { mt->SetMultithreadProtected(TRUE); mt->Release(); }
+    static UINT token;
+    if (!manager && FAILED(MFCreateDXGIDeviceManager(&token, &manager))) return false;
+    return SUCCEEDED(manager->ResetDevice(device, token));
+}
+
+// Pilote graphique mis a jour ou plante : recree le peripherique, reessaye chaque seconde
+static bool DeviceOk() {
+    if (device && SUCCEEDED(device->GetDeviceRemovedReason())) return true;
+    for (int i = 0; i < count; i++) { Stop(sc[i]); sc[i].failed = false; }
+    if (device) { device->Release(); device = nullptr; }
+    if (CreateDevice()) return true;
+    if (device) { device->Release(); device = nullptr; }
+    return false;
 }
 
 static void Clear() {
@@ -308,15 +356,21 @@ static void Clear() {
 
 static const wchar_t* ValueName(int i) { static wchar_t n[16]; wsprintfW(n, L"Video%d", i); return n; }
 
+// La zone de travail bouge avec la barre des taches : inutile de relancer les videos
+static void UpdateWork() {
+    for (int i = 0; i < count; i++) { MONITORINFO m = { sizeof m }; if (GetMonitorInfoW(sc[i].mon, &m)) sc[i].work = m.rcWork; }
+}
+
 // Detecte les ecrans et relit le fond de chacun
 static void Detect() {
+    if (busy) { redetect = true; return; }
     Clear();
     EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR h, HDC, LPRECT, LPARAM) -> BOOL {
         if (count == 8) return FALSE;
         Screen& s = sc[count];
         MONITORINFO m = { sizeof m }; GetMonitorInfoW(h, &m);
         s.mon = h; s.area = m.rcMonitor; s.work = m.rcWork; s.since = 0; s.pos = 0; s.covered = s.gone = false; s.changed = GetTickCount64();
-        s.notify.screen = count; s.file[0] = 0;
+        s.notify[0].screen = s.notify[1].screen = count; s.failed = false; s.file[0] = 0;
         DWORD n = sizeof s.file;
         if (RegGetValueW(HKEY_CURRENT_USER, KEY, ValueName(count), RRF_RT_REG_SZ, 0, s.file, &n)) {
             n = sizeof s.file; RegGetValueW(HKEY_CURRENT_USER, KEY, L"Video", RRF_RT_REG_SZ, 0, s.file, &n);
@@ -404,32 +458,56 @@ static std::vector<std::wstring> Videos() {
     return v;
 }
 
+static std::wstring NameAt(int i) {
+    wchar_t name[MAX_PATH] = L"";
+    LVITEMW it = {}; it.pszText = name; it.cchTextMax = MAX_PATH;
+    SendMessageW(list, LVM_GETITEMTEXTW, i, (LPARAM)&it);
+    return wcsncmp(name, L"★ ", 2) ? name : name + 2;
+}
+
 static void Refresh() {
+    int cur = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+    std::wstring keep = cur >= 0 ? NameAt(cur) : L"";
+    SendMessageW(list, WM_SETREDRAW, FALSE, 0);
     ListView_DeleteAllItems(list);
     wchar_t q[128] = L""; GetWindowTextW(search, q, 128);
     for (auto& name : Videos()) {
         if (q[0] && !StrStrIW(name.c_str(), q)) continue;
-        if (!cache.count(name)) cache[name] = Thumb((std::wstring(folder) + L"\\" + name).c_str());
         std::wstring label = (IsFav(name.c_str()) ? L"★ " : L"") + name;
         LVITEMW it = {}; it.mask = LVIF_TEXT | LVIF_IMAGE; it.iItem = ListView_GetItemCount(list);
-        it.pszText = &label[0]; it.iImage = cache[name];
-        SendMessageW(list, LVM_INSERTITEMW, 0, (LPARAM)&it);
+        it.pszText = &label[0]; it.iImage = cache.count(name) ? cache[name] : I_IMAGENONE;
+        int i = (int)SendMessageW(list, LVM_INSERTITEMW, 0, (LPARAM)&it);
+        if (name == keep) { ListView_SetItemState(list, i, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED); ListView_EnsureVisible(list, i, FALSE); }
     }
+    SendMessageW(list, WM_SETREDRAW, TRUE, 0);
+    SetWindowTextW(ctl, ListView_GetItemCount(list) || q[0] ? L"FondAnime" : L"FondAnime - clique sur « Ajouter » pour commencer");
+    SetTimer(ctl, 3, 10, nullptr);
+}
+
+// Une miniature par tic : la fenetre reste utilisable pendant le chargement
+static void LoadThumb() {
+    if (ListView_GetEditControl(list)) return;
+    int n = ListView_GetItemCount(list);
+    for (int i = 0; i < n; i++) {
+        std::wstring name = NameAt(i);
+        if (cache.count(name)) continue;
+        LVITEMW it = {}; it.mask = LVIF_IMAGE; it.iItem = i;
+        it.iImage = cache[name] = Thumb((std::wstring(folder) + L"\\" + name).c_str());
+        SendMessageW(list, LVM_SETITEMW, 0, (LPARAM)&it);
+        return;
+    }
+    KillTimer(ctl, 3);
 }
 
 static bool Selected(wchar_t* out) {
     int i = ListView_GetNextItem(list, -1, LVNI_SELECTED);
     if (i < 0) return false;
-    wchar_t name[MAX_PATH] = L"";
-    LVITEMW it = {}; it.pszText = name; it.cchTextMax = MAX_PATH;
-    SendMessageW(list, LVM_GETITEMTEXTW, i, (LPARAM)&it);
-    return swprintf(out, MAX_PATH, L"%ls\\%ls", folder, wcsncmp(name, L"★ ", 2) ? name : name + 2) > 0;
+    return swprintf(out, MAX_PATH, L"%ls\\%ls", folder, NameAt(i).c_str()) > 0;
 }
 
 static void Assign(int i, const wchar_t* f) {
     Screen& s = sc[i];
-    Stop(s); s.pos = 0; s.since = 0; s.changed = GetTickCount64(); lstrcpyW(s.file, f);
-    if (!Wanted(s)[0] && IsWindow(s.video)) { DestroyWindow(s.video); s.video = nullptr; }
+    s.pos = 0; s.failed = false; s.changed = GetTickCount64(); lstrcpyW(s.file, f); // Apply lance le fondu
     RegSetKeyValueW(HKEY_CURRENT_USER, KEY, ValueName(i), REG_SZ, f, (lstrlenW(f) + 1) * 2);
 }
 
@@ -472,14 +550,14 @@ static void NextAll() { for (int i = 0; i < count; i++) Next(i); userPause = fal
 static void Rotate() {
     if (!rotMin) return;
     for (int i = 0; i < count; i++)
-        if ((sc[i].engine || sc[i].img) && !sc[i].stopped && GetTickCount64() - sc[i].changed >= rotMin * 60000ULL) Next(i);
+        if ((sc[i].engine || sc[i].img || sc[i].failed) && !sc[i].stopped && GetTickCount64() - sc[i].changed >= rotMin * 60000ULL) Next(i);
 }
 
 static bool Rename(int item, const wchar_t* text) {
     ListView_SetItemState(list, item, LVIS_SELECTED, LVIS_SELECTED);
     wchar_t old[MAX_PATH], now[MAX_PATH];
     if (!text || !*text || wcspbrk(text, L"\\/:*?\"<>|") || !Selected(old)) return false;
-    swprintf(now, MAX_PATH, L"%ls\\%ls%ls", folder, text, PathFindExtensionW(old));
+    if (swprintf(now, MAX_PATH, L"%ls\\%ls%ls", folder, text, PathFindExtensionW(old)) < 0) return false;
     bool used[8] = {};
     for (int i = 0; i < count; i++) if ((used[i] = !lstrcmpiW(old, sc[i].file))) Stop(sc[i]);
     for (int i = 0; i < count; i++) if (!lstrcmpiW(old, sc[i].shown)) Stop(sc[i]);
@@ -493,29 +571,26 @@ static bool Rename(int item, const wchar_t* text) {
         std::wstring o = PathFindFileNameW(old);
         if (IsFav(o.c_str())) { SetFav(o.c_str(), false); SetFav(PathFindFileNameW(now), true); }
         cache.erase(o);
-    }
+        ListView_SetItemText(list, item, 0, PathFindFileNameW(now)); // Refresh garde ainsi la selection
+        PostMessageW(ctl, WM_COMMAND, ID_SEARCH, 0); // pas de Refresh pendant la notification d'edition
+    } else MessageBoxW(ctl, L"Impossible de renommer : ce nom existe déjà ou le fichier est utilisé.", L"FondAnime", MB_ICONWARNING);
     Apply();
     return ok;
 }
 
 // Copie les videos choisies dans Videos\FondAnime
 static void Add() {
-    static wchar_t f[8192]; f[0] = 0;
+    std::vector<wchar_t> buf(1 << 18); wchar_t* f = buf.data(); // assez pour des milliers de fichiers
     OPENFILENAMEW o = { sizeof o };
-    o.hwndOwner = ctl; o.lpstrFile = f; o.nMaxFile = 8192;
-    o.lpstrFilter = L"Fonds\0*.mp4;*.mov;*.wmv;*.m4v;*.gif;*.jpg;*.jpeg;*.png\0";
+    o.hwndOwner = ctl; o.lpstrFile = f; o.nMaxFile = (DWORD)buf.size();
+    o.lpstrFilter = FILTER;
     o.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_ALLOWMULTISELECT | OFN_EXPLORER;
     if (!GetOpenFileNameW(&o)) return;
-    static wchar_t from[32768]; int n = 0;
+    std::wstring from;
     wchar_t* p = f + lstrlenW(f) + 1;
-    if (!*p) n = swprintf(from, 32767, L"%ls", f) + 1;
-    else for (; *p; p += lstrlenW(p) + 1) {
-        int k = swprintf(from + n, 32767 - n, L"%ls\\%ls", f, p);
-        if (k < 0) break;
-        n += k + 1;
-    }
-    from[n] = 0;
-    CopyIn(from);
+    if (!*p) { from = f; from += L'\0'; }
+    else for (; *p; p += lstrlenW(p) + 1) { from += f; from += L'\\'; from += p; from += L'\0'; }
+    CopyIn(from.c_str());
 }
 
 static void Use() {
@@ -530,19 +605,32 @@ static void Use() {
 static void Remove() {
     wchar_t f[MAX_PATH + 1] = {};
     if (!Selected(f)) return;
-    for (int i = 0; i < count; i++) if (!lstrcmpiW(f, sc[i].file)) Assign(i, L"");
-    for (int k = 0; k < 3; k++) if (!lstrcmpiW(f, special[k])) {
-        special[k][0] = 0; RegSetKeyValueW(HKEY_CURRENT_USER, KEY, SPECIAL[k], REG_SZ, L"", 2);
+    const wchar_t* name = PathFindFileNameW(f);
+    wchar_t q[MAX_PATH + 64]; swprintf(q, MAX_PATH + 64, L"Envoyer « %ls » à la corbeille ?", name);
+    if (MessageBoxW(ctl, q, L"FondAnime", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    // Libere le fichier avant de le supprimer, remet tout en place si la suppression echoue
+    bool used[8] = {}, spec[3] = {};
+    for (int k = 0; k < 3; k++) if ((spec[k] = !lstrcmpiW(f, special[k]))) special[k][0] = 0;
+    for (int i = 0; i < count; i++) {
+        if ((used[i] = !lstrcmpiW(f, sc[i].file))) sc[i].file[0] = 0;
+        if (!lstrcmpiW(f, sc[i].shown)) Stop(sc[i]);
+        else EndFade(sc[i]);
     }
-    for (int i = 0; i < count; i++) if (!lstrcmpiW(f, sc[i].shown)) Stop(sc[i]);
+    Apply();
     SHFILEOPSTRUCTW op = {};
-    op.hwnd = ctl; op.wFunc = FO_DELETE; op.pFrom = f; op.fFlags = FOF_ALLOWUNDO;
+    op.hwnd = ctl; op.wFunc = FO_DELETE; op.pFrom = f; op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING;
     SHFileOperationW(&op);
-    cache.erase(PathFindFileNameW(f));
-    Refresh();
+    bool kept = PathFileExistsW(f);
+    for (int k = 0; k < 3; k++) if (spec[k]) {
+        if (kept) lstrcpyW(special[k], f);
+        else RegSetKeyValueW(HKEY_CURRENT_USER, KEY, SPECIAL[k], REG_SZ, L"", 2);
+    }
+    for (int i = 0; i < count; i++) if (used[i]) Assign(i, kept ? f : L"");
+    if (!kept) { SetFav(name, false); cache.erase(name); }
+    Apply(); Refresh();
 }
 
-static void Show() { Refresh(); ShowWindow(ctl, SW_RESTORE); SetForegroundWindow(ctl); }
+static void Show() { Refresh(); ShowWindow(ctl, IsIconic(ctl) || !IsWindowVisible(ctl) ? SW_RESTORE : SW_SHOW); SetForegroundWindow(ctl); SetFocus(list); }
 
 static void Layout() {
     RECT r; GetClientRect(ctl, &r);
@@ -587,8 +675,6 @@ static void Paint() {
     SetTextColor(dc, TXT); SelectObject(dc, title); TextOutW(dc, S(20), S(12), L"FondAnime", 9);
     const wchar_t* sub = L"Double-clique sur un fond pour l'appliquer";
     SetTextColor(dc, DIM); SelectObject(dc, font); TextOutW(dc, S(20), S(50), sub, lstrlenW(sub));
-    if (list && !ListView_GetItemCount(list)) SetWindowTextW(ctl, L"FondAnime - clique sur « Ajouter » pour commencer");
-    else SetWindowTextW(ctl, L"FondAnime");
     EndPaint(ctl, &p);
 }
 
@@ -655,6 +741,7 @@ static LRESULT CALLBACK CfgProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     if (m == WM_DESTROY) cfg = nullptr;
     if (m == WM_COMMAND) {
         int id = LOWORD(wp);
+        if (id == IDCANCEL) { DestroyWindow(w); return 0; }
         if (HIWORD(wp) == CBN_SELCHANGE && id >= ID_TH && id <= ID_MODE) {
             int i = (int)SendMessageW((HWND)lp, CB_GETCURSEL, 0, 0);
             if (id == ID_TH) Set(L"Threshold", threshold = TH[i]);
@@ -675,7 +762,7 @@ static LRESULT CALLBACK CfgProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             else {
                 OPENFILENAMEW o = { sizeof o };
                 o.hwndOwner = w; o.lpstrFile = special[i]; o.nMaxFile = MAX_PATH; o.lpstrInitialDir = folder;
-                o.lpstrFilter = L"Fonds\0*.mp4;*.mov;*.wmv;*.m4v;*.gif;*.jpg;*.jpeg;*.png\0"; o.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+                o.lpstrFilter = FILTER; o.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
                 if (!GetOpenFileNameW(&o)) special[i][0] = 0;
             }
             RegSetKeyValueW(HKEY_CURRENT_USER, KEY, SPECIAL[i], REG_SZ, special[i], (lstrlenW(special[i]) + 1) * 2);
@@ -730,17 +817,23 @@ static void Settings() {
     ShowWindow(cfg, SW_SHOW);
 }
 
+static void Fonts() {
+    if (font) { DeleteObject(font); DeleteObject(title); }
+    font = CreateFontW(-S(14), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    title = CreateFontW(-S(28), 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    for (HWND c : {combo, list, search}) if (c) SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
+}
+
 static void BuildUi() {
     const wchar_t* t[] = { L"+ Ajouter", L"Appliquer", L"Supprimer", L"Dossier", L"Pause", L"Démarrage" };
     int id[] = { ID_ADD, ID_APPLY, ID_DEL, ID_DIR, ID_PAUSE, ID_BOOT };
-    font = CreateFontW(-S(14), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    title = CreateFontW(-S(28), 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    Fonts();
     BOOL dark = TRUE; DwmSetWindowAttribute(ctl, 20, &dark, sizeof dark);
-    combo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST, 0, 0, 0, 0, ctl, nullptr, inst, nullptr);
+    combo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST, 0, 0, 0, 0, ctl, nullptr, inst, nullptr);
     SetWindowTheme(combo, L"DarkMode_CFD", nullptr);
     SendMessageW(combo, WM_SETFONT, (WPARAM)font, TRUE);
     thumbs = ImageList_Create(S(208), S(117), ILC_COLOR32, 16, 16);
-    list = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_ICON | LVS_SINGLESEL | LVS_AUTOARRANGE | LVS_SHOWSELALWAYS | LVS_EDITLABELS,
+    list = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_ICON | LVS_SINGLESEL | LVS_AUTOARRANGE | LVS_SHOWSELALWAYS | LVS_EDITLABELS,
                            0, 0, 0, 0, ctl, (HMENU)ID_LIST, inst, nullptr);
     SetWindowTheme(list, L"DarkMode_Explorer", nullptr);
     SendMessageW(list, WM_SETFONT, (WPARAM)font, TRUE);
@@ -789,12 +882,22 @@ static void Menu() {
     if (c == ID_QUIT) DestroyWindow(ctl);
 }
 
+// Faux pour un message venant d'un moteur deja remplace
+static bool Current(WPARAM i, LPARAM gen) { return (int)i < count && sc[i].engine && sc[i].notify[sc[i].slot].gen == gen; }
+
 static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     static UINT taskbar = RegisterWindowMessageW(L"TaskbarCreated");
     if (m == taskbar) { Shell_NotifyIconW(NIM_ADD, &nid); Detect(); }
     switch (m) {
     case WM_TRAY: if (lp == WM_RBUTTONUP) Menu(); if (lp == WM_LBUTTONUP) Show(); return 0;
     case WM_SIZE: Layout(); return 0;
+    case WM_DPICHANGED: {
+        RECT* r = (RECT*)lp;
+        if (cfg) DestroyWindow(cfg); // construite pour l'ancienne echelle
+        Fonts();
+        SetWindowPos(w, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        Layout(); return 0;
+    }
     case WM_PAINT: Paint(); return 0;
     case WM_DROPFILES: Drop((HDROP)wp); return 0;
     case WM_HOTKEY: NextAll(); return 0;
@@ -804,6 +907,8 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     case WM_CLOSE: ShowWindow(w, SW_HIDE); return 0;
     case WM_COMMAND:
         switch (LOWORD(wp)) {
+        case IDOK: if (GetFocus() == list) Use(); break;
+        case IDCANCEL: ShowWindow(w, SW_HIDE); break;
         case ID_CFG: Settings(); break;
         case ID_SEARCH: if (HIWORD(wp) == EN_CHANGE || !lp) Refresh(); break;
         case ID_FAV: { wchar_t f[MAX_PATH]; if (Selected(f)) { const wchar_t* n = PathFindFileNameW(f); SetFav(n, !IsFav(n)); Refresh(); } break; }
@@ -816,10 +921,10 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         case ID_BOOT: ToggleBoot(); break;
         }
         return 0;
-    case WM_META: if ((int)wp < count && sc[wp].engine) { Fit(sc[wp]); if (sc[wp].pos > 0) sc[wp].engine->SetCurrentTime(sc[wp].pos); } Apply(); return 0;
-    case WM_FAIL: MessageBoxW(w, L"Vidéo illisible. Utilise un MP4 en H.264.", L"FondAnime", MB_ICONWARNING); return 0;
-    case WM_READY: if ((int)wp < count) sc[wp].ready = true; return 0;
-    case WM_TIMER: if (wp == 2) { Animate(); return 0; } Rotate(); excluded = Excluded(); for (int i = 0; i < count; i++) Hidden(sc[i].work, sc[i].covered, sc[i].gone); Apply(); return 0;
+    case WM_META: if (Current(wp, lp)) { Fit(sc[wp]); if (sc[wp].pos > 0) sc[wp].engine->SetCurrentTime(sc[wp].pos); } Apply(); return 0;
+    case WM_FAIL: if (Current(wp, lp)) Fail(sc[wp]); return 0;
+    case WM_READY: if (Current(wp, lp)) sc[wp].ready = true; return 0;
+    case WM_TIMER: if (wp == 2) { Animate(); return 0; } if (wp == 3) { LoadThumb(); return 0; } Rotate(); excluded = Excluded(); for (int i = 0; i < count; i++) Hidden(sc[i].work, sc[i].covered, sc[i].gone); Apply(); return 0;
     case WM_NOTIFY:
         if (((NMHDR*)lp)->code == (UINT)LVN_BEGINLABELEDITW) {
             wchar_t f[MAX_PATH];
@@ -828,11 +933,18 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         }
         if (((NMHDR*)lp)->code == (UINT)LVN_ENDLABELEDITW) {
             NMLVDISPINFOW* d = (NMLVDISPINFOW*)lp;
-            if (d->item.pszText && Rename(d->item.iItem, d->item.pszText)) PostMessageW(w, WM_COMMAND, ID_SEARCH, 0);
+            if (d->item.pszText) Rename(d->item.iItem, d->item.pszText);
             return FALSE;
         }
-        if (((NMHDR*)lp)->hwndFrom == list && ((NMHDR*)lp)->code == (UINT)NM_DBLCLK) Use(); return 0;
-    case WM_SETTINGCHANGE: if (wp == SPI_SETWORKAREA) Detect(); return 0;
+        if (((NMHDR*)lp)->code == (UINT)LVN_KEYDOWN) {
+            WORD k = ((NMLVKEYDOWN*)lp)->wVKey;
+            if (k == VK_DELETE) Remove();
+            if (k == VK_F2) SendMessageW(w, WM_COMMAND, ID_REN, 0);
+            return 0;
+        }
+        if (((NMHDR*)lp)->hwndFrom == list && ((NMHDR*)lp)->code == (UINT)NM_DBLCLK) Use();
+        return 0;
+    case WM_SETTINGCHANGE: if (wp == SPI_SETWORKAREA) UpdateWork(); return 0;
     case WM_WTSSESSION_CHANGE:
         if (wp == WTS_SESSION_LOCK) locked = true;
         if (wp == WTS_SESSION_UNLOCK) locked = false;
@@ -850,18 +962,14 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR cmd, int) {
     inst = h;
     CreateMutexW(nullptr, TRUE, L"FondAnimeUnique");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        AllowSetForegroundWindow(ASFW_ANY);
         PostMessageW(FindWindowW(L"FondCtl", nullptr), WM_TRAY, 0, WM_LBUTTONUP); return 0;
     }
     SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     MFStartup(MF_VERSION);
     ULONG_PTR gdi; Gdiplus::GdiplusStartupInput gin; Gdiplus::GdiplusStartup(&gdi, &gin, nullptr);
-    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-            D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr))) return 1;
-    ID3D10Multithread* mt = nullptr;
-    if (SUCCEEDED(device->QueryInterface(IID_ID3D10Multithread, (void**)&mt))) { mt->SetMultithreadProtected(TRUE); mt->Release(); }
-    UINT token; MFCreateDXGIDeviceManager(&token, &manager); manager->ResetDevice(device, token);
+    if (!CreateDevice()) { MessageBoxW(nullptr, L"Carte graphique compatible Direct3D 11 introuvable.", L"FondAnime", MB_ICONERROR); return 1; }
 
     WNDCLASSW c = {}; c.hInstance = h; c.lpfnWndProc = ImageProc; c.lpszClassName = L"FondVideo";
     RegisterClassW(&c);
@@ -890,7 +998,10 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR cmd, int) {
     Detect();
     if (!wcsstr(cmd, L"--tray")) Show();
     MSG msg;
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if ((cfg && IsDialogMessageW(cfg, &msg)) || (msg.hwnd != ctl && IsDialogMessageW(ctl, &msg))) continue;
+        TranslateMessage(&msg); DispatchMessageW(&msg);
+    }
     MFShutdown();
     return 0;
 }

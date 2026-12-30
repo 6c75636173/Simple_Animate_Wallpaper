@@ -1,5 +1,19 @@
 # Suivi des mises à jour
 
+## 2.4.0 - 30/12/2026
+(Numérotation alignée sur celle des versions Git.)
+- Correction : le fondu fonctionne aussi quand on change de fond à la main ou par rotation.
+- Correction : un fond pouvait être créé en double au démarrage et garder son fichier verrouillé.
+- Correction : annuler une suppression ne retire plus le fond ; un fond supprimé quitte aussi les favoris.
+- Correction : un fond illisible affiche une seule notification, au lieu de fenêtres d'erreur qui s'empilent.
+- Correction : les vidéos ne redémarrent plus quand la barre des tâches change la zone de travail.
+- Correction : reprise après une mise à jour ou un plantage du pilote graphique.
+- Correction : ajout d'un grand nombre de fichiers en une fois.
+- Ajout : formats MKV et WebM.
+- Ajout : clavier (Tab, Entrée pour appliquer, F2 pour renommer, Suppr, Échap).
+- Amélioration : les miniatures se chargent sans bloquer la fenêtre, la sélection est conservée.
+- Amélioration : textes adaptés quand la fenêtre change d'écran, version visible dans les propriétés de l'exe.
+
 ## 1.8.0 - 30/12/2026
 - Ajout : images JPG/PNG et GIF animés.
 - Ajout : fondu entre les fonds, fonds jour, nuit et batterie.
