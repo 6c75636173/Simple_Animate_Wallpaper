@@ -1,5 +1,9 @@
 # Suivi des mises à jour
 
+## 1.5.0 - 30/12/2026
+- Ajout : fenêtre Paramètres (seuil, délai mémoire, batterie, remplir/ajuster, applications en exception).
+- Correction : la vidéo n’est déchargée que si le bureau est entièrement caché.
+
 ## 1.4.0 - 30/12/2026
 - Interface : thème sombre, boutons redessinés, miniatures plus grandes, nouvelle icône.
 

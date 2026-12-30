@@ -6,6 +6,7 @@
 #include <shobjidl.h>
 #include <dxgi1_3.h>
 #include <uxtheme.h>
+#include <shlwapi.h>
 #include <knownfolders.h>
 #include <stdio.h>
 #include <wchar.h>
@@ -18,6 +19,10 @@
 #include "mfmediaengine.h"
 
 static HINSTANCE inst;
+static DWORD threshold = 90, delaySec = 30, battery = 1, mode = 0;
+static wchar_t except[4096] = L"|";
+static HWND cfg, exlist;
+static bool excluded;
 static HWND ctl;
 static IMFDXGIDeviceManager* manager;
 static ID3D11Device* device;
@@ -25,7 +30,7 @@ static bool userPause, locked, screenOff;
 static NOTIFYICONDATAW nid;
 static const wchar_t* KEY = L"Software\\FondAnime";
 static const wchar_t* RUN = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-enum { WM_TRAY = WM_APP, WM_META, WM_FAIL, ID_OPEN = 1, ID_PAUSE, ID_BOOT, ID_QUIT, ID_ADD, ID_APPLY, ID_DEL, ID_DIR, ID_LIST };
+enum { WM_TRAY = WM_APP, WM_META, WM_FAIL, ID_OPEN = 1, ID_PAUSE, ID_BOOT, ID_QUIT, ID_ADD, ID_APPLY, ID_DEL, ID_DIR, ID_LIST, ID_CFG, ID_TH, ID_DELAY, ID_BAT, ID_MODE, ID_EXC, ID_EXADD, ID_EXDEL };
 static HWND list, combo, ctrls[7];
 static HIMAGELIST thumbs;
 static HFONT font, title;
@@ -51,7 +56,7 @@ struct Notify : IMFMediaEngineNotify {
 
 struct Screen {
     HMONITOR mon; RECT area, work; HWND video; IMFMediaEngine* engine;
-    wchar_t file[MAX_PATH]; bool covered; ULONGLONG since; double pos; Notify notify;
+    wchar_t file[MAX_PATH]; bool covered, gone; ULONGLONG since; double pos; Notify notify;
 };
 static Screen sc[8];
 static int count;
@@ -74,7 +79,7 @@ static BOOL CALLBACK Covers(HWND w, LPARAM region) {
 }
 
 // Vrai si moins de 10 % du bureau reste visible
-static bool Hidden(const RECT& work) {
+static void Hidden(const RECT& work, bool& covered, bool& gone) {
     HRGN rg = CreateRectRgnIndirect(&work);
     EnumWindows(Covers, (LPARAM)rg);
     DWORD n = GetRegionData(rg, 0, nullptr);
@@ -86,7 +91,9 @@ static bool Hidden(const RECT& work) {
     }
     if (d) HeapFree(GetProcessHeap(), 0, d);
     DeleteObject(rg);
-    return left * 10 < (long long)(work.right - work.left) * (work.bottom - work.top);
+    long long total = (long long)(work.right - work.left) * (work.bottom - work.top);
+    covered = left * 100 <= total * (100 - threshold);
+    gone = left == 0;
 }
 
 // Place la fenêtre video derriere les icones (ancien et nouveau bureau 24H2)
@@ -138,16 +145,34 @@ static void Play(Screen& s) {
     a->Release(); f->Release();
 }
 
+static bool ExeName(wchar_t* out) {
+    DWORD pid = 0, n = MAX_PATH; wchar_t path[MAX_PATH];
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!p) return false;
+    bool ok = QueryFullProcessImageNameW(p, 0, path, &n);
+    CloseHandle(p);
+    if (ok) lstrcpyW(out, PathFindFileNameW(path));
+    return ok;
+}
+
+static bool Excluded() {
+    wchar_t exe[MAX_PATH], key[MAX_PATH + 3];
+    if (!except[1] || !ExeName(exe)) return false;
+    wsprintfW(key, L"|%s|", exe);
+    return StrStrIW(except, key) != nullptr;
+}
+
 // Pause, puis liberation de la video apres 30 s cachee
 static void Apply() {
     SYSTEM_POWER_STATUS p; GetSystemPowerStatus(&p);
     for (int i = 0; i < count; i++) {
         Screen& s = sc[i];
-        bool unseen = s.covered || locked || screenOff;
-        bool stop = unseen || userPause || p.ACLineStatus == 0;
+        bool unseen = s.gone || locked || screenOff;
+        bool stop = unseen || s.covered || userPause || excluded || (battery && p.ACLineStatus == 0);
         if (!unseen) s.since = 0;
         else if (!s.since) s.since = GetTickCount64();
-        if (s.engine && s.since && GetTickCount64() - s.since > 30000) {
+        if (delaySec && s.engine && s.since && GetTickCount64() - s.since > delaySec * 1000ULL) {
             s.pos = s.engine->GetCurrentTime();
             Stop(s);
             IDXGIDevice3* d = nullptr;
@@ -173,7 +198,7 @@ static void Detect() {
         if (count == 8) return FALSE;
         Screen& s = sc[count];
         MONITORINFO m = { sizeof m }; GetMonitorInfoW(h, &m);
-        s.mon = h; s.area = m.rcMonitor; s.work = m.rcWork; s.since = 0; s.pos = 0; s.covered = false;
+        s.mon = h; s.area = m.rcMonitor; s.work = m.rcWork; s.since = 0; s.pos = 0; s.covered = s.gone = false;
         s.notify.screen = count; s.file[0] = 0;
         DWORD n = sizeof s.file;
         if (RegGetValueW(HKEY_CURRENT_USER, KEY, ValueName(count), RRF_RT_REG_SZ, 0, s.file, &n)) {
@@ -203,7 +228,8 @@ static void Fit(Screen& s) {
     if (FAILED(engine->QueryInterface(IID_IMFMediaEngineEx, (void**)&ex))) return;
     float k = ((float)r.right / r.bottom) / ((float)vw / vh);
     MFVideoNormalizedRect src = {0, 0, 1, 1};
-    if (k < 1) { src.left = (1 - k) / 2; src.right = 1 - src.left; }
+    if (mode == 1) {}
+    else if (k < 1) { src.left = (1 - k) / 2; src.right = 1 - src.left; }
     else { src.top = (1 - 1 / k) / 2; src.bottom = 1 - src.top; }
     MFARGB black = {0, 0, 0, 255};
     ex->UpdateVideoStream(&src, &r, &black);
@@ -326,6 +352,7 @@ static void Layout() {
     MoveWindow(ctrls[1], r.right - m - S(120), y, S(120), bh, TRUE);
     MoveWindow(ctrls[4], r.right - m - S(228), y, S(100), bh, TRUE);
     MoveWindow(ctrls[5], r.right - m - S(392), y, S(156), bh, TRUE);
+    MoveWindow(ctrls[6], r.right - m - S(368), S(20), S(116), bh, TRUE);
     ListView_Arrange(list, LVA_DEFAULT);
     InvalidateRect(ctl, nullptr, TRUE);
 }
@@ -359,6 +386,103 @@ static void Paint() {
     EndPaint(ctl, &p);
 }
 
+static DWORD Get(const wchar_t* name, DWORD def) {
+    DWORD v, n = sizeof v;
+    return RegGetValueW(HKEY_CURRENT_USER, KEY, name, RRF_RT_REG_DWORD, 0, &v, &n) ? def : v;
+}
+static void Set(const wchar_t* name, DWORD v) { RegSetKeyValueW(HKEY_CURRENT_USER, KEY, name, REG_DWORD, &v, sizeof v); }
+
+static void LoadSettings() {
+    threshold = Get(L"Threshold", 90); delaySec = Get(L"Delay", 30);
+    battery = Get(L"Battery", 1); mode = Get(L"Mode", 0);
+    DWORD n = sizeof except;
+    if (RegGetValueW(HKEY_CURRENT_USER, KEY, L"Except", RRF_RT_REG_SZ, 0, except, &n)) lstrcpyW(except, L"|");
+}
+
+static void SaveExceptions() {
+    lstrcpyW(except, L"|");
+    wchar_t t[MAX_PATH];
+    int n = (int)SendMessageW(exlist, LB_GETCOUNT, 0, 0);
+    for (int i = 0; i < n; i++) {
+        if (SendMessageW(exlist, LB_GETTEXTLEN, i, 0) >= MAX_PATH) continue;
+        SendMessageW(exlist, LB_GETTEXT, i, (LPARAM)t);
+        if (lstrlenW(except) + lstrlenW(t) + 2 < 4096) { lstrcatW(except, t); lstrcatW(except, L"|"); }
+    }
+    RegSetKeyValueW(HKEY_CURRENT_USER, KEY, L"Except", REG_SZ, except, (lstrlenW(except) + 1) * 2);
+}
+
+static const DWORD TH[] = {75, 90, 100}, DL[] = {10, 30, 120, 0};
+
+static HWND Child(const wchar_t* cls, const wchar_t* text, DWORD style, int id, int x, int y, int w, int h) {
+    HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, S(x), S(y), S(w), S(h), cfg, (HMENU)(INT_PTR)id, inst, nullptr);
+    SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
+    return c;
+}
+
+static void Choice(int id, int y, const wchar_t* label, const wchar_t* items, int sel) {
+    Child(L"STATIC", label, 0, 0, 20, y + 4, 220, 24);
+    HWND c = Child(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, id, 250, y, 180, 200);
+    SetWindowTheme(c, L"DarkMode_CFD", nullptr);
+    for (; *items; items += lstrlenW(items) + 1) SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)items);
+    SendMessageW(c, CB_SETCURSEL, sel, 0);
+}
+
+static LRESULT CALLBACK CfgProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
+    if (m == WM_DRAWITEM) { DrawButton((DRAWITEMSTRUCT*)lp); return TRUE; }
+    if (m == WM_CTLCOLORSTATIC || m == WM_CTLCOLORLISTBOX) {
+        SetTextColor((HDC)wp, TXT); SetBkColor((HDC)wp, m == WM_CTLCOLORSTATIC ? BG : PANEL);
+        SetDCBrushColor((HDC)wp, m == WM_CTLCOLORSTATIC ? BG : PANEL);
+        return (LRESULT)GetStockObject(DC_BRUSH);
+    }
+    if (m == WM_DESTROY) cfg = nullptr;
+    if (m == WM_COMMAND) {
+        int id = LOWORD(wp);
+        if (HIWORD(wp) == CBN_SELCHANGE && id >= ID_TH && id <= ID_MODE) {
+            int i = (int)SendMessageW((HWND)lp, CB_GETCURSEL, 0, 0);
+            if (id == ID_TH) Set(L"Threshold", threshold = TH[i]);
+            if (id == ID_DELAY) Set(L"Delay", delaySec = DL[i]);
+            if (id == ID_BAT) Set(L"Battery", battery = !i);
+            if (id == ID_MODE) { Set(L"Mode", mode = i); for (int k = 0; k < count; k++) Fit(sc[k]); }
+        }
+        if (id == ID_EXADD) {
+            wchar_t f[MAX_PATH] = L"";
+            OPENFILENAMEW o = { sizeof o };
+            o.hwndOwner = w; o.lpstrFile = f; o.nMaxFile = MAX_PATH;
+            o.lpstrFilter = L"Programmes\0*.exe\0"; o.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+            if (GetOpenFileNameW(&o)) { SendMessageW(exlist, LB_ADDSTRING, 0, (LPARAM)PathFindFileNameW(f)); SaveExceptions(); }
+        }
+        if (id == ID_EXDEL) {
+            SendMessageW(exlist, LB_DELETESTRING, SendMessageW(exlist, LB_GETCURSEL, 0, 0), 0);
+            SaveExceptions();
+        }
+        return 0;
+    }
+    return DefWindowProcW(w, m, wp, lp);
+}
+
+static void Settings() {
+    if (cfg) { SetForegroundWindow(cfg); return; }
+    RECT r = {0, 0, S(450), S(430)};
+    AdjustWindowRect(&r, WS_CAPTION | WS_SYSMENU, FALSE);
+    cfg = CreateWindowExW(0, L"FondCfg", L"Paramètres", WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
+                          r.right - r.left, r.bottom - r.top, ctl, nullptr, inst, nullptr);
+    BOOL dark = TRUE; DwmSetWindowAttribute(cfg, 20, &dark, sizeof dark);
+    Choice(ID_TH, 20, L"Pause si le bureau est caché à", L"75 %\0" L"90 %\0" L"100 %\0", threshold == 75 ? 0 : threshold == 100 ? 2 : 1);
+    Choice(ID_DELAY, 62, L"Libérer la mémoire après", L"10 secondes\0" L"30 secondes\0" L"2 minutes\0" L"Jamais\0", delaySec == 10 ? 0 : delaySec == 120 ? 2 : delaySec == 0 ? 3 : 1);
+    Choice(ID_BAT, 104, L"Pause sur batterie", L"Oui\0" L"Non\0", !battery);
+    Choice(ID_MODE, 146, L"Affichage de l'image", L"Remplir\0" L"Ajuster\0", mode);
+    Child(L"STATIC", L"Toujours mettre en pause quand ces applications sont au premier plan :", 0, 0, 20, 196, 410, 40);
+    exlist = Child(L"LISTBOX", L"", WS_VSCROLL | LBS_NOINTEGRALHEIGHT, ID_EXC, 20, 240, 410, 126);
+    SetWindowTheme(exlist, L"DarkMode_Explorer", nullptr);
+    for (wchar_t* p = except + 1; *p; ) {
+        wchar_t* e = wcschr(p, L'|'); if (!e) break;
+        *e = 0; SendMessageW(exlist, LB_ADDSTRING, 0, (LPARAM)p); *e = L'|'; p = e + 1;
+    }
+    Child(L"BUTTON", L"+ Ajouter", BS_OWNERDRAW | WS_TABSTOP, ID_EXADD, 20, 378, 120, 34);
+    Child(L"BUTTON", L"Retirer", BS_OWNERDRAW | WS_TABSTOP, ID_EXDEL, 150, 378, 100, 34);
+    ShowWindow(cfg, SW_SHOW);
+}
+
 static void BuildUi() {
     const wchar_t* t[] = { L"+ Ajouter", L"Appliquer", L"Supprimer", L"Dossier", L"Pause", L"Démarrage" };
     int id[] = { ID_ADD, ID_APPLY, ID_DEL, ID_DIR, ID_PAUSE, ID_BOOT };
@@ -377,6 +501,7 @@ static void BuildUi() {
     ListView_SetImageList(list, thumbs, LVSIL_NORMAL);
     ListView_SetIconSpacing(list, S(230), S(170));
     ListView_SetBkColor(list, PANEL); ListView_SetTextBkColor(list, PANEL); ListView_SetTextColor(list, TXT);
+    ctrls[6] = CreateWindowExW(0, L"BUTTON", L"Paramètres", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0, ctl, (HMENU)ID_CFG, inst, nullptr);
     for (int i = 0; i < 6; i++)
         ctrls[i] = CreateWindowExW(0, L"BUTTON", t[i], WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                    0, 0, 0, 0, ctl, (HMENU)(INT_PTR)id[i], inst, nullptr);
@@ -421,6 +546,7 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     case WM_CLOSE: ShowWindow(w, SW_HIDE); return 0;
     case WM_COMMAND:
         switch (LOWORD(wp)) {
+        case ID_CFG: Settings(); break;
         case ID_ADD: Add(); break;
         case ID_APPLY: Use(); break;
         case ID_DEL: Remove(); break;
@@ -431,7 +557,7 @@ static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_META: if ((int)wp < count && sc[wp].engine) { Fit(sc[wp]); if (sc[wp].pos > 0) sc[wp].engine->SetCurrentTime(sc[wp].pos); } Apply(); return 0;
     case WM_FAIL: MessageBoxW(w, L"Vidéo illisible. Utilise un MP4 en H.264.", L"FondAnime", MB_ICONWARNING); return 0;
-    case WM_TIMER: for (int i = 0; i < count; i++) sc[i].covered = Hidden(sc[i].work); Apply(); return 0;
+    case WM_TIMER: excluded = Excluded(); for (int i = 0; i < count; i++) Hidden(sc[i].work, sc[i].covered, sc[i].gone); Apply(); return 0;
     case WM_NOTIFY: if (((NMHDR*)lp)->hwndFrom == list && ((NMHDR*)lp)->code == (UINT)NM_DBLCLK) Use(); return 0;
     case WM_SETTINGCHANGE: if (wp == SPI_SETWORKAREA) Detect(); return 0;
     case WM_WTSSESSION_CHANGE:
@@ -466,6 +592,8 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR cmd, int) {
     WNDCLASSW c = {}; c.hInstance = h; c.lpfnWndProc = DefWindowProcW; c.lpszClassName = L"FondVideo";
     RegisterClassW(&c);
     c.lpfnWndProc = Proc; c.lpszClassName = L"FondCtl"; c.hbrBackground = CreateSolidBrush(BG); c.hIcon = LoadIconW(h, MAKEINTRESOURCEW(2)); c.hCursor = LoadCursorW(nullptr, IDC_ARROW); RegisterClassW(&c);
+    c.lpfnWndProc = CfgProc; c.lpszClassName = L"FondCfg"; RegisterClassW(&c);
+    c.lpfnWndProc = Proc; c.lpszClassName = L"FondCtl";
     ctl = CreateWindowExW(0, L"FondCtl", L"FondAnime - Bibliothèque", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 700, 460, nullptr, nullptr, h, nullptr);
     nid.cbSize = sizeof nid; nid.hWnd = ctl; nid.uID = 1;
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP; nid.uCallbackMessage = WM_TRAY;
@@ -482,7 +610,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR cmd, int) {
     }
     int u = GetDpiForWindow(ctl);
     SetWindowPos(ctl, 0, 0, 0, MulDiv(960, u, 96), MulDiv(620, u, 96), SWP_NOMOVE | SWP_NOZORDER);
-    BuildUi(); Layout();
+    LoadSettings(); BuildUi(); Layout();
     Detect();
     if (!wcsstr(cmd, L"--tray")) Show();
     MSG msg;

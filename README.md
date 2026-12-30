@@ -13,6 +13,8 @@ Fond d'écran vidéo léger pour Windows 10 et 11.
 ## Économie de ressources
 Pause si les fenêtres cachent au moins 90 % du bureau, sur batterie, session verrouillée ou écran éteint. Son coupé. Après 30 s cachée, la vidéo est déchargée de la mémoire.
 
+Ces réglages se changent dans **Paramètres**.
+
 ## Formats
 MP4, M4V, MOV, WMV (selon les codecs installés). Conseillé : H.264, résolution de l'écran, 30 images/s.
 
@@ -23,4 +25,4 @@ MP4, M4V, MOV, WMV (selon les codecs installés). Conseillé : H.264, résolutio
 Nécessite `mfmediaengine.h` (dépôt mingw-w64) à côté des sources si votre version ne le fournit pas.
 
     windres app.rc app.o
-    g++ -Os -s -static -municode -mwindows -I. fond.cpp app.o -o FondAnime.exe -lmfplat -lmfuuid -ld3d11 -ldxguid -lole32 -loleaut32 -lshell32 -lcomdlg32 -lwtsapi32 -ldwmapi -ladvapi32 -luser32 -lgdi32 -luuid -lcomctl32 -luxtheme
+    g++ -Os -s -static -municode -mwindows -I. fond.cpp app.o -o FondAnime.exe -lmfplat -lmfuuid -ld3d11 -ldxguid -lole32 -loleaut32 -lshell32 -lcomdlg32 -lwtsapi32 -ldwmapi -ladvapi32 -luser32 -lgdi32 -luuid -lcomctl32 -luxtheme -lshlwapi
