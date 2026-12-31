@@ -1,0 +1,51 @@
+name: Compiler et publier
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  compiler:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64-posix
+      - run: sh build.sh
+      - run: sha256sum FondAnime.exe | tee SHA256SUMS.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FondAnime
+          path: |
+            FondAnime.exe
+            SHA256SUMS.txt
+
+  # Sur main : si le numéro en haut de CHANGELOG.md n'a pas encore été publié, la version sort toute seule.
+  publier:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: compiler
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency: publier
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          name: FondAnime
+      - name: Publier la version si elle est nouvelle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=$(sed -n 's/^## \([0-9][0-9.]*\).*/\1/p' CHANGELOG.md | head -1)
+          grep -q "\"FileVersion\", \"$v\"" app.rc || { echo "::error::CHANGELOG.md annonce $v, mais app.rc a un autre numéro"; exit 1; }
+          if gh release view "v$v" >/dev/null 2>&1; then echo "v$v est déjà publiée"; exit 0; fi
+          {
+            echo "**Pour installer** : télécharge \`FondAnime.exe\` ci-dessous et lance-le. Il n'y a rien d'autre à installer."
+            echo
+            awk '/^## /{n++} n==1' CHANGELOG.md | tail -n +2
+          } > notes.md
+          gh release create "v$v" FondAnime.exe SHA256SUMS.txt --target "$GITHUB_SHA" --title "FondAnime $v" --notes-file notes.md

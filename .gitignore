@@ -1,0 +1,5 @@
+# Le programme se télécharge dans les versions publiées, il n'est pas gardé dans le code
+*.exe
+*.o
+SHA256SUMS.txt
+notes.md
